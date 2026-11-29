@@ -13,12 +13,16 @@ import sys
 
 import numpy as np
 import pydicom
+import pydicom.datadict
 
 from harness import ToolResult, Toolset, tool
 from . import layout as L
+
+HERE_DIR = os.path.dirname(os.path.abspath(__file__))
 from . import scan as S
 from . import uids as U
 from . import journal as J
+from . import case as CM
 
 SAFE_TAGS = [
     "Modality", "BodyPartExamined", "ImageType", "SliceThickness", "SpacingBetweenSlices", "PixelSpacing",
@@ -66,147 +70,49 @@ def setup(params):
         paths = files[sid]
         return pydicom.dcmread(os.path.join(root, paths[len(paths) // 2]), stop_before_pixels=not pixels), len(paths)
 
-    def folder_of(sid):
-        """Top folder of a series inside the case (e.g. the plan / fraction folder); names masked by redact."""
-        p = files[sid][0].replace("\\", "/")
-        return redact(p.split("/")[0]) if "/" in p else "."
-
-    inst_by_path = {i["path"]: i for i in res["instances"]}
-    uid_to_id = {inst_by_path[p[0]]["series_uid"]: sid for sid, p in files.items()
-                 if p[0] in inst_by_path and inst_by_path[p[0]].get("series_uid")}
-    sop_to_id = {i["sop_uid"]: sid for sid, ps in files.items() for p in ps
-                 for i in [inst_by_path.get(p)] if i and i.get("sop_uid")}
-    # ---- plans from the DICOM content (never from folder names, which can be anything) ----------------------
-    # An RTSTRUCT names its image series; the images, derived images and RTDOSE of one plan share that image's
-    # origin (ImagePositionPatient); an RTPLAN carries the same label as its structure set. Each plan is named
-    # after its structure set label ("AKZ01_FX26_ADAPT" -> Fx26). Ambiguous matches are left unassigned.
-    def head(sid):
-        return pydicom.dcmread(os.path.join(root, files[sid][0]), stop_before_pixels=True)
+    # ---- how the series belong together: UID references first, weaker evidence named (case.py) ----------------
+    C = CM.Case(root, res, rows, files, redact)
+    folder_of, in_folder, head = C.folder, C.in_folder, C.head
+    rts = [r["id"] for r in rows if r["modality"] == "RTSTRUCT"]
 
     def own_refs(sid):
-        """Image series an RTSTRUCT references by UID."""
-        try:
-            ds = head(sid)
-        except Exception:
-            return []
-        return [uid_to_id.get(str(se.SeriesInstanceUID), "missing")
-                for fr in ds.get("ReferencedFrameOfReferenceSequence", [])
-                for st in fr.get("RTReferencedStudySequence", [])
-                for se in st.get("RTReferencedSeriesSequence", [])]
+        """Image series an RTSTRUCT names by UID."""
+        return C.refs_to(sid, "image")
 
-    def origin(sid):
-        """(x, y, lowest z) of a volume, rounded to 0.1 mm; None for non-volume objects."""
-        try:
-            ds = head(sid)
-            ipp = ds.get("ImagePositionPatient")
-            if ipp is None or len(ipp) != 3:
-                return None
-            zs = [inst_by_path[p]["slice_z"] for p in files[sid] if inst_by_path.get(p, {}).get("slice_z") is not None]
-            z = min(zs) if len(zs) > 1 else float(ipp[2])
-            return (round(float(ipp[0]), 1), round(float(ipp[1]), 1), round(z, 1))
-        except Exception:
-            return None
+    def plan_label(sid):
+        return C.plan_label(sid)
 
-    PLAN = {}               # series id -> RTSTRUCT id of its plan
-    PLAN_LABEL = {}         # RTSTRUCT id -> structure set label
-    PLAN_HOW = {}           # series id -> how it was matched
-    rts = [r["id"] for r in rows if r["modality"] == "RTSTRUCT"]
-    by_origin = {}
-    for rt in rts:
-        try:
-            ds = head(rt)
-            PLAN_LABEL[rt] = str(ds.get("StructureSetLabel") or ds.get("StructureSetName") or "").strip()
-        except Exception:
-            PLAN_LABEL[rt] = ""
-        PLAN[rt], PLAN_HOW[rt] = rt, "itself"
-        refs = [x for x in own_refs(rt) if x in by_id]
-        if refs and origin(refs[0]):
-            by_origin.setdefault(origin(refs[0]), []).append(rt)
-    for r in rows:
-        sid = r["id"]
-        if r["modality"] in ("RTSTRUCT", "RTPLAN"):
-            continue
-        o = origin(sid)
-        if o and len(by_origin.get(o, [])) == 1:
-            PLAN[sid], PLAN_HOW[sid] = by_origin[o][0], "same image origin"
-    def uid_ref(sid, kw):
-        """Series id of the object a UID reference points to (None if the UID is not in this data)."""
-        try:
-            for it in head(sid).get(kw, []):
-                rid = sop_to_id.get(str(it.get("ReferencedSOPInstanceUID", "")))
-                if rid:
-                    return rid
-        except Exception:
-            pass
-        return None
-
-    # RTPLAN: its own structure set reference first; the same label only as fallback (broken UIDs)
-    for r in rows:
-        if r["modality"] == "RTPLAN":
-            rt = uid_ref(r["id"], "ReferencedStructureSetSequence")
-            if rt in PLAN_LABEL:
-                PLAN[r["id"]], PLAN_HOW[r["id"]] = rt, "UID reference"
-                continue
-            try:
-                lab = str(head(r["id"]).get("RTPlanLabel") or "").strip().upper()
-            except Exception:
-                lab = ""
-            hit = [rt for rt in rts if lab and PLAN_LABEL[rt].upper() == lab and r["patient"] == by_id[rt]["patient"]]
-            if len(hit) == 1:
-                PLAN[r["id"]], PLAN_HOW[r["id"]] = hit[0], "same label"
-    # RTDOSE: dose -> plan -> structure set by UID first (overrides the origin match), or a direct reference
-    for r in rows:
-        if r["modality"] == "RTDOSE":
-            pl = uid_ref(r["id"], "ReferencedRTPlanSequence")
-            rt = PLAN.get(pl) if pl and PLAN_HOW.get(pl) == "UID reference" else None
-            rt = rt or uid_ref(r["id"], "ReferencedStructureSetSequence")
-            if rt in PLAN_LABEL:
-                PLAN[r["id"]], PLAN_HOW[r["id"]] = rt, "UID reference"
-    # a label shared by several structure sets ("RTstruct", "ANON") does not name a plan
-    label_count = {}
-    for rt, lab in PLAN_LABEL.items():
-        label_count[lab.upper()] = label_count.get(lab.upper(), 0) + 1
-    for rt, lab in list(PLAN_LABEL.items()):
-        if lab and label_count[lab.upper()] > 1 and not re.search(r"(?i)fx[_ -]?\d+", lab):
-            PLAN_LABEL[rt] = ""
-
-    refs_cache = {}
+    def plan_names():
+        return C.all_plan_names()
 
     def rt_refs(sid):
-        """What an RT object points to: RTSTRUCT -> image series; RTPLAN -> structure set;
-        RTDOSE -> plan and structure set. UID references first; if those are broken, the content match."""
-        if sid not in refs_cache:
-            out = []
-            try:
-                ds = head(sid)
-                out += own_refs(sid)
-                for kw, label, mod in (("ReferencedRTPlanSequence", "plan", "RTPLAN"),
-                                       ("ReferencedStructureSetSequence", "structures", "RTSTRUCT")):
-                    for it in ds.get(kw, []):
-                        rid = sop_to_id.get(str(it.get("ReferencedSOPInstanceUID", "")))
-                        if rid:
-                            out.append(f"{label} {rid}")
-                if ds.get("Modality") in ("RTDOSE", "RTPLAN") and PLAN.get(sid):
-                    rt, how = PLAN[sid], PLAN_HOW[sid]
-                    if not any(x.startswith("structures") for x in out):
-                        out.append(f"structures {rt} (by {how})")
-                    if ds.get("Modality") == "RTDOSE" and not any(x.startswith("plan") for x in out):
-                        pl = [x for x, p in PLAN.items() if p == rt and by_id[x]["modality"] == "RTPLAN"]
-                        if len(pl) == 1:
-                            out.append(f"plan {pl[0]} (by {how})")
-                if ds.get("Modality") in ("RTDOSE", "RTPLAN") and not any(x.startswith("structures") for x in out):
-                    out.append("structures not identifiable")
-            except Exception:
-                pass
-            refs_cache[sid] = list(dict.fromkeys(out))
-        return refs_cache[sid]
+        """What an object points to (UID references), and its plan when that was found another way."""
+        out = [t if k == "image" else f"{k} {t}" for t, k in C.refs.get(sid, []) if t in by_id]
+        out += [f"{k} reference broken (UID not in this data)" for k in C.broken_refs(sid)]
+        if C.how.get(sid) and not C.how[sid].startswith(("UID", "itself")):
+            out.append(f"plan {C.plan_label(sid)} (by {C.how[sid]})")
+        return list(dict.fromkeys(out))
+
+    def tag_value(ds, kw):
+        """A header value for the model: identifying fields and person names are never shown."""
+        el = ds.data_element(kw) if kw in ds else None
+        if el is None:
+            return None
+        if kw in CM.ID_FIELDS or el.VR == "PN":
+            return "(present - identifying, value not shown; use check_identifiers)"
+        if el.VR == "SQ":
+            items = list(el.value or [])
+            keys = sorted({x.keyword for it in items for x in it if x.keyword})[:12]
+            return f"sequence of {len(items)} item(s)" + (f"; fields: {', '.join(keys)}" if keys else "")
+        if el.VR in ("OB", "OW", "OF", "OD", "UN"):
+            return f"(binary, {len(el.value or b'')} bytes)"
+        return redact(str(el.value))[:200]
 
     @tool("list_series",
           "List series (one line each: id, modality, category, description, file count, slice thickness, "
-          "plan = the plan/fraction it belongs to, found from the DICOM content (structure set label, image "
-          "origin); refs = what an RT object points to; folder = where the files lie, "
-          "which can be arbitrary). Series ids are numbered in scan order, NOT by fraction - group by plan=. "
-          "Optional filters narrow the list.",
+          "plan = the structure set it belongs to (from UID references, else named evidence), refs = what it "
+          "points to, folder = where the files lie). The header lists the plans ordered by date with their "
+          "labels. Series ids are numbered in scan order. Optional filters narrow the list.",
           {"type": "object", "properties": {
               "modality": {"type": "string", "description": "DICOM code: CT, MR, PT (=PET), NM, US, CR/DX (X-ray), MG, "
                                                             "XA, RTPLAN, RTSTRUCT, RTDOSE, SR, SEG, OT. Several allowed, "
@@ -216,17 +122,34 @@ def setup(params):
                                                             "document, presentation_state, rt, registration, "
                                                             "segmentation, other"},
               "text": {"type": "string", "description": "case-insensitive substring of description/protocol"},
-              "plan": {"type": "string", "description": "only this plan, a name as shown in plan="},
-              "folder": {"type": "string", "description": "case-insensitive substring of the folder"},
+              "plan": {"type": "string", "description": "only this plan, a name from the header (several: "
+                                                        "comma-separated)"},
+              "folder": {"type": "string", "description": "a folder path as shown in folder= ('Fx6/FD' = that "
+                                                          "folder), or one folder name ('FD' = every folder "
+                                                          "with that name)"},
+              "where": {"type": "string", "description": "any DICOM header field, e.g. 'Manufacturer=ViewRay' or "
+                                                         "'ImageType=DERIVED; SliceThickness=3' (substring, ';' "
+                                                         "between conditions). Identifying fields cannot be used."},
               "patient": {"type": "string", "description": "patient pseudonym, e.g. P003"}}})
-    def list_series(modality=None, category=None, text=None, patient=None, folder=None, plan=None):
+    def list_series(modality=None, category=None, text=None, patient=None, folder=None, plan=None, where=None):
         mods = None
         if modality:
             mods = set()
             for k in re.split(r"[/,;|\s]+", modality.strip().upper()):
                 if k:
                     mods |= MOD_ALIASES.get(k, {k})
-        out = []
+        conds = []
+        for c_ in [x for x in str(where or "").split(";") if x.strip()]:
+            kw, _, val = c_.partition("=")
+            kw = kw.strip()
+            if not pydicom.datadict.tag_for_keyword(kw):
+                return f"NOT RUN: '{kw}' is not a DICOM keyword (e.g. Manufacturer, ImageType, SliceThickness)"
+            if kw in CM.ID_FIELDS or pydicom.datadict.dictionary_VR(pydicom.datadict.tag_for_keyword(kw)) == "PN":
+                return f"NOT RUN: {kw} identifies people - it cannot be used as a filter (use check_identifiers)"
+            conds.append((kw, val.strip().lower()))
+        wanted = set(x.strip() for x in str(plan or "").split(",") if x.strip())
+        exact_folder = bool(folder) and any(in_folder(folder_of(r["id"]), folder) for r in rows)
+        out, ids = [], []
         for r in rows:
             if mods and r["modality"].upper() not in mods:
                 continue
@@ -237,13 +160,15 @@ def setup(params):
             if text and text.lower() not in (r["series_description"] + " " + r["protocol_name"]).lower():
                 continue
             fol = folder_of(r["id"])
-            if folder and folder.lower() not in fol.lower():
+            if folder and not (in_folder(fol, folder) or (not exact_folder and folder.lower() in fol.lower())):
+                continue
+            if wanted and not wanted & set(C.plan_names(r["id"])):
+                continue
+            if conds and not all(v in str(head(r["id"]).get(k, "") or "").lower() for k, v in conds):
                 continue
             pl = plan_label(r["id"])
-            if plan and not re.search(rf"(?i)(?<![a-z0-9]){re.escape(plan.strip())}(?![0-9])", pl):
-                continue
             prot = r["protocol_name"] if r["protocol_name"] and r["protocol_name"] != r["series_description"] else ""
-            refs = rt_refs(r["id"]) if r["modality"] in ("RTSTRUCT", "RTPLAN", "RTDOSE") else []
+            refs = rt_refs(r["id"])
             if r["modality"] == "RTDOSE":
                 size = f"dose grid {r['frames']} planes" if r["frames"] else "dose grid"
             elif r["modality"] in ("RTSTRUCT", "RTPLAN", "SR", "PR", "KO", "REG"):
@@ -252,39 +177,45 @@ def setup(params):
                 size = f"1 multi-frame file, {r['frames']} frames"
             else:
                 size = f"slices={r['n_files']}"
+            ids.append(r["id"])
             out.append(f"{r['id']} | {r['modality']} | {r['category']} | {r['series_description'] or '-'}"
                        f"{' / ' + prot if prot else ''} | {size}"
                        f"{' | thick=' + r['slice_thickness'] if r['slice_thickness'] else ''}"
                        f" | plan={pl or '?'}{' | refs=' + ','.join(refs) if refs else ''} | folder={fol}"
                        f"{' | PHI-flag' if r['phi_in_text'] else ''}")
         if not out:
-            return "no matching series"
+            used = [k for k, v in (("modality", modality), ("category", category), ("text", text),
+                                   ("patient", patient), ("folder", folder), ("plan", plan), ("where", where)) if v]
+            msg = f"no series matches {', '.join(used) or 'the filters'} ({len(rows)} series in all) - try fewer filters"
+            if folder:
+                msg += ". Folders: " + ", ".join(sorted({folder_of(r["id"]) for r in rows})[:60])
+            return msg
         more = f"\n... {len(out) - 80} more (use filters)" if len(out) > 80 else ""
         counts = {}
-        for line in out:
-            m = line.split(" | ")[1]
-            counts[m] = counts.get(m, 0) + 1
-        head = f"{len(out)} series (" + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) + ")"
-        plans = {}
-        for line in out:
-            p_ = line.split(" | plan=")[1].split(" | ")[0] if " | plan=" in line else "?"
-            plans[p_] = plans.get(p_, 0) + 1
-        known = [p_ for p_ in plans if p_ != "?"]
-        if known:
-            def nat(p_):
-                m = re.match(r"Fx(\d+)$", p_)
-                return (1, int(m.group(1))) if m else ((2, 0) if p_ == "?" else (0, 0))
-            fx = [p_ for p_ in known if nat(p_)[0] == 1]
-            head += (f"\n{len(known)} plans" + (f" ({len(fx)} fractions Fx.., {len(known) - len(fx)} other)"
-                                                if fx else "") + ": " +
-                     ", ".join(f"{p_} [{plans[p_]} series]" for p_ in sorted(plans, key=lambda p_: (nat(p_), p_))))
-        return head + ":\n" + "\n".join(out[:80]) + more
+        for sid in ids:
+            counts[by_id[sid]["modality"]] = counts.get(by_id[sid]["modality"], 0) + 1
+        head_ = f"{len(out)} series (" + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) + ")"
+        shown = {p_ for sid in ids for p_ in C.plan_of.get(sid, [])}
+        unassigned = sum(1 for sid in ids if not C.plan_of.get(sid))
+        if shown:
+            order = sorted(shown, key=lambda p_: (C.plans[p_]["patient"], C.plans[p_]["order"]))
+            head_ += (f"\n{len(shown)} plans (one per structure set; ordered by date, day = days after the "
+                      f"patient's first plan; use the names for plan= / structure_set=):\n" +
+                      "\n".join("  " + C.describe_plan(p_) + f", {len([x for x in C.members(p_) if x in ids])} "
+                                 f"series" for p_ in order[:60]) +
+                      (f"\n  ({unassigned} series without a plan: plan=?)" if unassigned else ""))
+        return head_ + "\n" + "\n".join(out[:80]) + more
 
     @tool("get_series_details",
-          "Technical header fields of one series (TR/TE, slice thickness, orientation, kVp, kernel, contrast ...). "
-          "No personal data.",
-          {"type": "object", "properties": {"series_id": {"type": "string"}}, "required": ["series_id"]})
-    def get_series_details(series_id):
+          "Header fields of one series: technical fields (TR/TE, slice thickness, orientation, kVp, kernel ...), "
+          "its plan and how that was found, what it references and what references it. tags='Keyword1, "
+          "Keyword2' reads any other DICOM fields (sequences are summarised). Identifying fields are never shown.",
+          {"type": "object", "properties": {
+              "series_id": {"type": "string"},
+              "tags": {"type": "string", "description": "optional DICOM keywords, comma-separated, e.g. "
+                                                        "'DoseSummationType, DoseComment, RTPlanLabel'"}},
+           "required": ["series_id"]})
+    def get_series_details(series_id, tags=None):
         if series_id not in by_id:
             return f"unknown series id {series_id}"
         r = by_id[series_id]
@@ -292,14 +223,25 @@ def setup(params):
         d = {"id": series_id, "category": r["category"], "sop_class": r["sop_name"],
              "description": r["series_description"], "protocol": r["protocol_name"], "files": n,
              "folder": folder_of(series_id)}
-        if r["modality"] == "RTSTRUCT":
-            d["contours_drawn_on"] = rt_refs(series_id) or "not stated in the file"
-        elif r["modality"] in ("RTPLAN", "RTDOSE"):
-            d["references"] = rt_refs(series_id) or "not stated in the file"
-        if PLAN.get(series_id):
+        refs = rt_refs(series_id)
+        if refs:
+            d["references"] = refs
+        back = [f"{s_} ({by_id[s_]['modality']})" for s_, _ in C.referenced_by(series_id)]
+        if back:
+            d["referenced_by"] = back
+        if C.plan_of.get(series_id):
             d["plan"] = plan_label(series_id)
-            d["plan_matched_by"] = PLAN_HOW[series_id]
-            d["other_series_of_this_plan"] = [x for x, p in PLAN.items() if p == PLAN[series_id] and x != series_id]
+            d["plan_found_by"] = C.how[series_id]
+            d["other_series_of_this_plan"] = [x for p_ in C.plan_of[series_id] for x in C.members(p_)
+                                              if x != series_id]
+        if tags:
+            for kw in [x.strip() for x in re.split(r"[,;\s]+", tags) if x.strip()]:
+                if not pydicom.datadict.tag_for_keyword(kw):
+                    d[kw] = "(not a DICOM keyword)"
+                    continue
+                v = tag_value(ds, kw)
+                d[kw] = v if v is not None else "(not in this series)"
+            return json.dumps(d, ensure_ascii=False)
         for t in SAFE_TAGS:
             v = S.s(ds, t)
             if v:
@@ -442,15 +384,22 @@ def setup(params):
     @tool("list_structures",
           "List the structures (ROI names) of an RTSTRUCT series with their standard AAPM TG-263 name and how "
           "sure the mapping is (standard/mapping/synonym = sure, target/helper = review, unmapped = kept as is).",
-          {"type": "object", "properties": {"series_id": {"type": "string", "description": "RTSTRUCT series id"}},
+          {"type": "object", "properties": {"series_id": {"type": "string", "description": "plan name (as list_series shows it) or RTSTRUCT series id"}},
            "required": ["series_id"]})
     def list_structures(series_id):
+        asked = series_id
+        p_ = C.plan_by_name(series_id)
+        if p_ is not None:
+            series_id = next((x for x in [p_] + C.members(p_) if by_id.get(x, {}).get("modality") == "RTSTRUCT"),
+                             None)
+            if series_id is None:
+                return f"plan {asked} has no RTSTRUCT (no structures)"
         r = by_id.get(series_id)
         if not r:
             return f"unknown series id {series_id}"
         if r["modality"] != "RTSTRUCT":
             return f"{series_id} is {r['modality']}, not RTSTRUCT"
-        lines = []
+        lines = [f"[{series_id} {plan_label(series_id)}]"] if plan_label(series_id) else []
         for path in files[series_id]:
             try:
                 names = N.rtstruct_roi_names(os.path.join(root, path))
@@ -458,7 +407,8 @@ def setup(params):
                 return f"cannot read RTSTRUCT ({type(e).__name__})"
             for x in N.standardize_all(names, names_map):
                 lines.append(f"{x['original']} -> {x['standard']} [{x['status']}] {x['note']}".rstrip())
-        return f"{len(lines)} structures:\n" + "\n".join(lines)
+        n = len(lines) - (1 if lines and lines[0].startswith("[") else 0)
+        return f"{n} structures:\n" + "\n".join(lines)
 
     # ---- write tool: organize (output path fixed by config, never chosen by the model)
     out_dir = os.path.abspath(os.path.expanduser(params.get("output") or L.out(root, "organized")))
@@ -535,6 +485,22 @@ def setup(params):
     mha_dir = os.path.abspath(os.path.expanduser(params.get("mha_output") or L.out(root, "mha")))
     from . import export_mha as E
 
+    def scope_ids(scope):
+        """Series ids for an export scope (plans, folders, ids) plus the images its RTSTRUCTs name.
+        Returns (ids, unknown parts)."""
+        ids, bad = set(), []
+        for p in [x.strip() for x in str(scope).split(",") if x.strip()]:
+            hit = {p} if p in by_id else {r["id"] for r in rows
+                                          if p.lower() in [n_.lower() for n_ in C.plan_names(r["id"])]}
+            hit = hit or {r["id"] for r in rows if in_folder(folder_of(r["id"]), p)}
+            ids |= hit
+            if not hit:
+                bad.append(p)
+        for sid in list(ids):
+            if by_id[sid]["modality"] == "RTSTRUCT":
+                ids |= {x for x in own_refs(sid) if x in by_id}
+        return ids, bad
+
     @tool("export_mha",
           f"Convert image series to MHA and RTSTRUCTs to one MHA mask per structure (plastimatch), into {mha_dir}. "
           "Each RTSTRUCT is put on the image series it references (found automatically) - normally leave "
@@ -548,25 +514,38 @@ def setup(params):
                                                     "that modality from the same plan folder"},
               "reference_series_id": {"type": "string", "description": "optional fallback image series id, used "
                                       "only for RTSTRUCTs whose own referenced series is missing"},
+              "scope": {"type": "string", "description": "optional: export only part of the case - plan names as "
+                                                         "list_series shows them, a folder path ('Fx6/FD') or "
+                                                         "folder name ('FD' = all such folders), or series ids; "
+                                                         "several comma-separated. Without it: everything."},
               "overwrite": OVERWRITE}},
           read_only=False, safe_when=lambda a: a.get("dry_run", True) is not False,
           deletes=lambda a: a.get("dry_run", True) is False and bool(a.get("overwrite")))
-    def export_mha(dry_run=True, reference_series_id=None, reference_modality="auto", overwrite=False):
+    def export_mha(dry_run=True, reference_series_id=None, reference_modality="auto", overwrite=False, scope=None):
         if reference_series_id and reference_series_id not in by_id:
             return f"unknown series id {reference_series_id}"
-        mod = (reference_modality or "auto").upper().replace("MRI", "MR")
+        only = None
+        if scope:
+            only, bad = scope_ids(scope)
+            if bad or not only:
+                fols = sorted({folder_of(r["id"]) for r in rows})
+                return (f"NOT RUN: scope '{', '.join(bad) or scope}' matches nothing. Plans: "
+                        f"{', '.join(plan_names()) or 'none'}. Folders: {', '.join(fols[:60])}. Series ids from "
+                        f"list_series also work.")
+        mod =(reference_modality or "auto").upper().replace("MRI", "MR")
         if mod not in ("AUTO", "CT", "MR"):
             return "reference_modality must be auto, CT or MR"
         refs = {"*": reference_series_id} if reference_series_id else {}
         err = O.check_output(root, mha_dir) if dry_run is not False else prepare_out(mha_dir, overwrite)
         if dry_run is not False:
-            return E.describe(rows, mha_dir) + \
+            return E.describe([r for r in rows if only is None or r["id"] in only], mha_dir) + \
+                (f"\nscope: {scope} ({len(only)} series)" if only else "") + \
                 f"\nreference for RTSTRUCT: {'each its own series' if mod == 'AUTO' else mod + ' of the same plan'}" + \
                 (f" (fallback {reference_series_id})" if refs else "") + \
                 (f"\nWARNING: {err}" if err else "\n(dry run - nothing written)")
         if err:
             return f"cannot export: {err}"
-        r = E.run(root, mha_dir, res, tree, rows, files, references=refs, redact=redact,
+        r = E.run(root, mha_dir, res, tree, rows, files, references=refs, redact=redact, only=only,
                   mapping_path=params.get("structure_names"),
                   reference_modality=None if mod == "AUTO" else mod)
         return (f"done: {r['images']} images, {r['rtstructs']} RTSTRUCTs ({'; '.join(r['rt_details']) or '-'}), "
@@ -577,31 +556,12 @@ def setup(params):
     from . import mha_tools as MT
     from . import structure_ops as OPS
 
-    FX = re.compile(r"(?i)(?<![a-z0-9])(fx|fraktion|fraction)[_ -]?(\d+)")
-
-    def plan_label(sid):
-        """Name of the plan a series belongs to, from its structure set label: 'Fx12' from 'AKZ01_FX12_ADAPT',
-        'baseline <label>' for a plan without fraction number; '' if the series belongs to no known plan."""
-        rt = PLAN.get(sid)
-        if not rt:
-            return ""
-        lab = PLAN_LABEL.get(rt, "")
-        pat = f"{by_id[rt]['patient']} " if len({r['patient'] for r in rows}) > 1 else ""   # several patients
-        m = FX.search(lab)
-        if m:
-            return f"{pat}Fx{m.group(2)}"
-        # 'baseline' only makes sense next to adaptive fractions; otherwise just the plan's label
-        word = "baseline" if any(FX.search(x) for x in PLAN_LABEL.values()) else "plan"
-        return f"{pat}{word} {lab}".strip() if lab else f"plan of {rt}"
-
-    def is_baseline(sid):
-        return plan_label(sid).startswith("baseline")
-
     def export():
         try:
             ex = MT.Export(mha_dir, derived=derived_dir)
         except FileNotFoundError:
-            return None, "no MHA export yet - call export_mha with dry_run=false first"
+            return None, ("no MHA export yet - the structure tools work on it. Ask the user whether to run "
+                          "export_mha (show its dry run first).")
         for s in ex.structures:
             s["plan"] = plan_label(s["rtstruct"])
         return ex, None
@@ -613,13 +573,8 @@ def setup(params):
             return ex, None
         q = str(structure_set).strip()
         sets = sorted({s["rtstruct"] for s in ex.structures if s["rtstruct"] in by_id})
-        if q in sets:
-            keep = {q}
-        elif q.lower() in ("baseline", "plan", "initial", "original plan", "basisplan", "base"):
-            keep = {rt for rt in sets if is_baseline(rt)}
-        else:
-            pat = re.compile(rf"(?i)(?<![a-z0-9]){re.escape(q)}(?![0-9])")
-            keep = {rt for rt in sets if pat.search(plan_label(rt)) or pat.search(PLAN_LABEL.get(rt, ""))}
+        parts = [x.strip() for x in q.split(",") if x.strip()]
+        keep = {rt for rt in sets if rt in parts or plan_label(rt) in parts}
         if not keep:
             return None, (f"no structure set matches '{q}'. Structure sets: " +
                           ", ".join(f"{rt} ({plan_label(rt)})" for rt in sets))
@@ -655,17 +610,52 @@ def setup(params):
                                             "several with ','. 'OARS' = all organs at risk, 'TARGETS' = all "
                                             "GTV/CTV/ITV/PTV"}
     PAT = {"type": "string", "description": "optional patient, e.g. P001"}
-    SET = {"type": "string", "description": "one plan only: a plan name as list_series shows it, or an RTSTRUCT id. "
-                                            "Without it every structure set (fraction) is included."}
-    SETS_NOTE = (" A case can hold one structure set per plan/fraction; each result line starts with "
-                 "[RTSTRUCT plan]. Works on the existing MHA export.")
+    SET = {"type": "string", "description": "one plan only: a plan name as list_series shows it, or an RTSTRUCT id "
+                                            "(several: comma-separated). Without it every structure set is included."}
+    SETS_NOTE = (" Works on the existing MHA export. Each result line starts with [RTSTRUCT plan]; one call covers "
+                 "all structure sets (or pass structure_set).")
 
-    @tool("structure_stats", "Volume (ml), centroid, extent, number of parts of structures." + SETS_NOTE,
-          {"type": "object", "properties": {"select": SEL, "structure_set": SET, "patient": PAT},
-           "required": ["select"]})
-    @guarded
-    def structure_stats(ex, select, patient=None):
-        return OPS.stats(ex, select, patient)
+    def with_sets_note(text):
+        """Results from several structure sets are different plans: say so in the result itself."""
+        sets = sorted(set(re.findall(r"\[(P\d{3}-S\d{2}-\d{2,3})\b", text or "")))
+        if len(sets) > 1:
+            text += (f"\n({len(sets)} structure sets = {len(sets)} different plans: report each line with its "
+                     "plan; never add values of different plans together)")
+        return text
+
+    dose_by_plan = {}                          # plan id -> the one RTDOSE of that plan
+    for r in rows:
+        if r["modality"] == "RTDOSE":
+            for p_ in C.plan_of.get(r["id"], []):
+                dose_by_plan.setdefault(p_, []).append(r["id"])
+    dose_by_plan = {k: v[0] for k, v in dose_by_plan.items() if len(v) == 1}
+
+    @tool("measure_structures",
+          "Measure structures. Without image_series_id: volume (ml), centroid, extent, number of parts. With an "
+          "image: HU statistics inside each structure; with an RTDOSE: dose metrics (Dmean, D98/D95/D50/D2, Vx). "
+          "image_series_id='plan_dose' = for each structure the RTDOSE of its own plan (usual for dose questions). "
+          "A given RTDOSE is used only with the structure set of its own plan." + SETS_NOTE,
+          {"type": "object", "properties": {
+              "select": SEL, "image_series_id": {"type": "string", "description": "optional: series id, or "
+                                                                                  "'plan_dose'"},
+              "v_levels": {"type": "string", "description": "dose levels in Gy for Vx, e.g. '20,30'"},
+              "structure_set": SET, "patient": PAT}, "required": ["select"]})
+    def measure_structures(select, image_series_id=None, v_levels="", structure_set=None, patient=None):
+        img = (image_series_id or "").strip()
+        if not img:
+            return with_sets_note(guarded(lambda ex: OPS.stats(ex, select, patient))(structure_set=structure_set))
+        note = ""
+        if img.lower() in ("plan_dose", "dose", "own_dose", "rtdose"):
+            img = lambda s_: dose_by_plan.get(s_["rtstruct"])
+        elif img in by_id and by_id[img]["modality"] == "RTDOSE" and not structure_set:
+            same = C.plan_of.get(img, [])[:1]
+            if same:
+                structure_set = same[0]
+                note = f"(dose {img} is from {plan_label(img)}: used with its structure set {same[0]})\n"
+        v = tuple(float(x) for x in str(v_levels or "").split(",") if x.strip())
+        out = guarded(lambda ex: OPS.values(ex, select, img or None, patient, v_levels=v))(
+            structure_set=structure_set)
+        return note + with_sets_note(out)
 
     @tool("compare_structures", "Dice, Jaccard, Hausdorff, HD95 and mean surface distance between two structures "
                                 "(per structure set when both are in the same set)." + SETS_NOTE,
@@ -673,64 +663,28 @@ def setup(params):
            "required": ["a", "b"]})
     @guarded
     def compare_structures(ex, a, b, patient=None):
-        return OPS.compare(ex, a, b, patient)
+        return with_sets_note(OPS.compare(ex, a, b, patient))
 
-    dose_by_plan = {}                          # RTSTRUCT id -> the RTDOSE of the same plan (content match)
-    for r in rows:
-        if r["modality"] == "RTDOSE" and PLAN.get(r["id"]):
-            dose_by_plan.setdefault(PLAN[r["id"]], []).append(r["id"])
-    dose_by_plan = {k: v[0] for k, v in dose_by_plan.items() if len(v) == 1}
-
-    @tool("structure_values", "HU statistics inside a structure, or dose metrics (Dmean, D98/D95/D50/D2, Vx) if "
-                              "image_series_id is an RTDOSE. image_series_id='plan_dose' = for each structure the "
-                              "RTDOSE of its own plan (usual for dose questions). Default image: the structure's "
-                              "reference image. A given RTDOSE is used only with the structure set of its own "
-                              "plan." + SETS_NOTE,
+    @tool("structure_op", f"Make a new structure from existing ones, saved in {derived_dir}: op=union / "
+                          "intersection / minus (first minus the others), or op=expand (mm > 0 grows, mm < 0 "
+                          "shrinks; 'x,y,z' for different margins). mm also adds a margin after union etc. "
+                          "rtstruct=true also writes an RTSTRUCT. Example: all GTVs -> select='GTV*', name='GTV_all'.",
           {"type": "object", "properties": {
-              "select": SEL, "image_series_id": {"type": "string", "description": "series id, or 'plan_dose'"},
-              "v_levels": {"type": "string", "description": "dose levels in Gy for Vx, e.g. '20,30'"},
-              "structure_set": SET, "patient": PAT}, "required": ["select"]})
-    def structure_values(select, image_series_id=None, v_levels="", structure_set=None, patient=None):
-        img = (image_series_id or "").strip()
-        note = ""
-        if img.lower() in ("plan_dose", "dose", "own_dose", "rtdose"):
-            img = lambda s: dose_by_plan.get(s["rtstruct"])
-        elif img in by_id and by_id[img]["modality"] == "RTDOSE" and not structure_set:
-            # a dose belongs to one plan: use it with that plan's structure set, not with every fraction
-            same = [PLAN[img]] if PLAN.get(img) else []
-            if same:
-                structure_set = same[0]
-                note = f"(dose {img} is from {plan_label(img)}: used with its structure set {same[0]})\n"
-        v = tuple(float(x) for x in str(v_levels or "").split(",") if x.strip())
-        out = guarded(lambda ex: OPS.values(ex, select, img or None, patient, v_levels=v))(
-            structure_set=structure_set)
-        return note + out
-
-    @tool("merge_structures", f"Combine structures into one new structure (union, intersection or minus), "
-                              f"optionally with a margin in mm; saved in {derived_dir}. rtstruct=true also writes "
-                              "an RTSTRUCT. Example: all GTVs -> select='GTV*', name='GTV_all'.",
-          {"type": "object", "properties": {
-              "select": SEL, "name": {"type": "string"},
-              "op": {"type": "string", "enum": ["union", "intersection", "minus"]},
-              "margin_mm": {"type": "number"}, "rtstruct": {"type": "boolean"}, "structure_set": SET, "patient": PAT},
-           "required": ["select", "name"]}, read_only=False)
+              "select": SEL, "op": {"type": "string", "enum": ["union", "intersection", "minus", "expand"]},
+              "mm": {"type": "string", "description": "margin in mm: '5', '-3' or '5,5,10' (default 0)"},
+              "name": {"type": "string", "description": "name of the new structure"},
+              "rtstruct": {"type": "boolean"}, "structure_set": SET, "patient": PAT},
+           "required": ["select", "op"]}, read_only=False)
     @guarded
-    def merge_structures(ex, select, name, op="union", margin_mm=0, rtstruct=False, patient=None):
+    def structure_op(ex, select, op="union", mm="0", name=None, rtstruct=False, patient=None):
+        m = num(mm or "0")
+        if op == "expand" and not m:
+            raise ValueError("op=expand needs mm (e.g. '5' or '-3')")
+        if not name:
+            label = ",".join(f"{x:g}" for x in m) if isinstance(m, list) else f"{m:+g}"
+            name = f"{select.strip('*?')}{label}mm" if op == "expand" else f"{op}_{select.strip('*?')}"
         rt = OPS.rtstruct_writer(root, files, derived_dir) if rtstruct else None
-        return OPS.merge(ex, derived_dir, select, name, op or "union", float(margin_mm or 0), patient, rt)
-
-    @tool("expand_structure", "Expand (mm > 0) or shrink (mm < 0) a structure; mm can be 'x,y,z'. "
-                              "rtstruct=true also writes an RTSTRUCT.",
-          {"type": "object", "properties": {
-              "select": SEL, "mm": {"type": "string", "description": "'5', '-3' or '5,5,10'"},
-              "name": {"type": "string"}, "rtstruct": {"type": "boolean"}, "structure_set": SET, "patient": PAT},
-           "required": ["select", "mm"]}, read_only=False)
-    @guarded
-    def expand_structure(ex, select, mm, name=None, rtstruct=False, patient=None):
-        m = num(mm)
-        label = ",".join(f"{x:g}" for x in m) if isinstance(m, list) else f"{m:+g}"
-        rt = OPS.rtstruct_writer(root, files, derived_dir) if rtstruct else None
-        return OPS.merge(ex, derived_dir, select, name or f"{select.strip('*?')}{label}mm", "union", m, patient, rt)
+        return OPS.merge(ex, derived_dir, select, name, "union" if op == "expand" else op, m, patient, rt)
 
     @tool("make_labelmap", "One multi-label file from several structures (e.g. for deep learning) + label table. "
                            "Later labels win where structures overlap.",
@@ -742,21 +696,27 @@ def setup(params):
     def make_labelmap(ex, labels, name="labels", patient=None):
         return OPS.labelmap(ex, derived_dir, str(labels), name or "labels", patient)
 
-    @tool("crop_to_structure", "Crop the reference image and all masks to a structure's box plus margin (mm).",
-          {"type": "object", "properties": {"select": SEL, "margin_mm": {"type": "number"}, "structure_set": SET, "patient": PAT},
-           "required": ["select"]}, read_only=False)
-    @guarded
-    def crop_to_structure(ex, select, margin_mm=20, patient=None):
-        return OPS.crop(ex, derived_dir, select, float(margin_mm or 20), patient)
-
-    @tool("resample_images", "Resample all images (linear) and masks (nearest) to a new spacing in mm.",
+    @tool("transform_images", "Write transformed copies of the exported images and masks: op=crop (to the box of "
+                              "a structure plus margin_mm) or op=resample (to a new spacing in mm; linear for "
+                              "images, nearest for masks).",
           {"type": "object", "properties": {
-              "spacing": {"type": "string", "description": "'1,1,1'"}, "structure_set": SET, "patient": PAT},
-           "required": ["spacing"]}, read_only=False)
+              "op": {"type": "string", "enum": ["crop", "resample"]},
+              "select": {**SEL, "description": "op=crop: the structure to crop to"},
+              "margin_mm": {"type": "number", "description": "op=crop: margin around the structure (default 20)"},
+              "spacing": {"type": "string", "description": "op=resample: '1,1,1' or '2'"},
+              "structure_set": SET, "patient": PAT}, "required": ["op"]}, read_only=False)
     @guarded
-    def resample_images(ex, spacing, patient=None):
-        sp = num(spacing)
-        return OPS.resample_all(ex, derived_dir, sp if isinstance(sp, list) else [sp] * 3, patient)
+    def transform_images(ex, op, select=None, margin_mm=20, spacing=None, patient=None):
+        if op == "crop":
+            if not select:
+                raise ValueError("op=crop needs select (the structure to crop to)")
+            return OPS.crop(ex, derived_dir, select, float(margin_mm or 20), patient)
+        if op == "resample":
+            if not spacing:
+                raise ValueError("op=resample needs spacing, e.g. '1,1,1'")
+            sp = num(spacing)
+            return OPS.resample_all(ex, derived_dir, sp if isinstance(sp, list) else [sp] * 3, patient)
+        raise ValueError("op must be crop or resample")
 
     @tool("export_dvh", "Cumulative DVH (CSV) of structures for an RTDOSE series (used with the structure set "
                         "of the same plan unless structure_set says otherwise).",
@@ -765,16 +725,26 @@ def setup(params):
            "required": ["select", "dose_series_id"]}, read_only=False)
     def export_dvh(select, dose_series_id, structure_set=None, patient=None):
         if not structure_set and dose_series_id in by_id:
-            same = [PLAN[dose_series_id]] if PLAN.get(dose_series_id) else []
+            same = C.plan_of.get(dose_series_id, [])[:1]
             structure_set = same[0] if same else None
         return guarded(lambda ex: OPS.write_dvh(ex, derived_dir, select, dose_series_id, patient))(
             structure_set=structure_set)
 
+    # allowed values from the data: offered to the model (enum) and checked by the harness before a tool runs
+    list_series.choices = lambda: {"plan": plan_names()}
+    list_structures.choices = lambda: {"series_id": plan_names() + sorted(rts)}
+    structure_tools = [measure_structures, compare_structures, structure_op, make_labelmap, transform_images,
+                       export_dvh]
+    for t_ in structure_tools:
+        if "structure_set" in t_.parameters.get("properties", {}):
+            t_.choices = lambda: {"structure_set": plan_names() + sorted(rts)}
+    gl = params.get("glossary") or os.path.join(os.path.dirname(os.path.dirname(HERE_DIR)), "configs", "glossary.md")
+    glossary = open(gl, encoding="utf-8").read() if os.path.isfile(gl) else ""
+
     n_st = sum(len(p["studies"]) for p in tree)
     return Toolset(name="dicom", tools=[list_series, get_series_details, lookup_uid, show_journal, view_thumbnail, list_structures,
                                         check_identifiers, organize_dicom,
-                                        anonymize_dicom, export_mha, structure_stats, compare_structures,
-                                        structure_values, merge_structures, expand_structure, make_labelmap,
-                                        crop_to_structure, resample_images, export_dvh],
-                   redact=redact,
+                                        anonymize_dicom, export_mha, measure_structures, compare_structures,
+                                        structure_op, make_labelmap, transform_images, export_dvh],
+                   redact=redact, instructions=glossary,
                    describe=f"{len(tree)} patients, {n_st} studies, {len(rows)} series in {root}")

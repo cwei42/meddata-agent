@@ -1,6 +1,6 @@
 # MedData Agent
 
-![version](https://img.shields.io/badge/version-0.12.2-blue)
+![version](https://img.shields.io/badge/version-0.13.0-blue)
 ![platform](https://img.shields.io/badge/platform-Jetson%20Orin%20Nano-76b900)
 ![model](https://img.shields.io/badge/LLM-local%20only-lightgrey)
 
@@ -214,12 +214,16 @@ Names a clinic uses differently go into `configs/structure_names.csv` (always wi
 Work on the MHA export; results go to `<case>/structures/`, never overwritten, each with a JSON describing the
 operation.
 
-- **Plans are found from the DICOM content, not from folder names:** a structure set names its image; images,
-  derived images and the dose of one plan share that image's origin; an RTPLAN carries its structure set's label;
-  the plan is named from that label (`AKZ01_FX26_ADAPT` → `Fx26`). Results are identical on a clean and on a
-  deliberately scrambled copy of the same data
-- **One structure set per plan or fraction:** every result line names its set, e.g. `[P001-S01-22 Fx30]`;
-  `structure_set='Fx30'` / `'baseline'` / an RTSTRUCT id selects one
+- **Plans come from the DICOM references, with no vendor or clinic naming rules** (`toolsets/dicom/case.py`).
+  UID references first: structure set → image, RT plan → structure set, dose → plan, record → plan, SEG →
+  image. Where a reference is missing (anonymizers often break them), weaker evidence is used and named in the
+  result: same label, same frame of reference, same image origin, same folder. A tie is left open, not guessed
+- **A plan = one structure set with everything that belongs to it.** It is named after its own label (e.g.
+  `AKZ01_FX26_ADAPT`); two plans with the same label get the folder that tells them apart. `list_series` lists
+  the plans ordered by date, with the day after the patient's first plan (no exact dates) and the fractions planned.
+  Reading `AKZ01_FX26_ADAPT` as "fraction 26" is left to the model
+- **One structure set per plan:** every result line names its set, e.g. `[P001-S01-22 AKZ01_FX30_ADAPT]`;
+  `structure_set=<plan name>` or an RTSTRUCT id selects one
 - **Dose:** `image_series_id='plan_dose'` uses each structure's own plan dose; a single RTDOSE is used only with its
   own plan's structure set
 - `--rtstruct` writes a new RTSTRUCT on the reference CT for import into a TPS (contains the CT's identifiers)
@@ -244,27 +248,46 @@ sequenceDiagram
     participant T as Tool
     U->>H: question
     H->>M: question + tool schemas
-    M->>H: tool call (e.g. structure_stats, structure_set=Fx30)
+    M->>H: tool call (e.g. measure_structures, structure_set=AKZ01_FX30_ADAPT)
     alt deletes or replaces an earlier result, or runs own code
         H->>U: show call / code — approve?
         U->>H: yes / no
     end
     H->>T: run (deterministic)
-    T->>H: result, e.g. [P001-S01-22 Fx30] PTV 324.38 ml
+    T->>H: result, e.g. [P001-S01-22 AKZ01_FX30_ADAPT] PTV 324.38 ml
     H->>M: result
     M->>H: answer
     H->>H: guards (redaction, unverified values)
     H->>U: answer
 ```
 
-**Tools** (dicom toolset): `list_series`, `get_series_details`, `lookup_uid`, `show_journal`, `view_thumbnail`, `list_structures`,
-`check_identifiers`,
-`structure_stats`, `compare_structures`, `structure_values`. Write tools: `organize_dicom`, `anonymize_dicom`,
-`export_mha`, `merge_structures`, `expand_structure`, `make_labelmap`, `crop_to_structure`, `resample_images`,
-`export_dvh`. They write only to new places and run without asking. A call that replaces an earlier result
-(`overwrite=true`) moves it to the recycle bin and needs approval.
-`list_series` shows each series' plan (from the DICOM content), RT references and folder, and can
-filter by plan (`plan='Fx12'`).
+**Tools** (dicom toolset) are general: few tools, each with parameters, rather than one tool per question.
+
+| Kind | Tools |
+|---|---|
+| Read the data | `list_series` (filters: modality, category, text, plan, folder, `where=` any header field), `get_series_details` (`tags=` any DICOM keyword; references in both directions), `list_structures`, `view_thumbnail`, `lookup_uid`, `check_identifiers`, `show_journal` |
+| Measure structures | `measure_structures` (volume / extent, or HU / dose metrics with an image), `compare_structures` |
+| Write | `organize_dicom`, `anonymize_dicom`, `export_mha` (`scope=` plans, a folder or series ids), `structure_op` (union / intersection / minus / expand), `make_labelmap`, `transform_images` (crop / resample), `export_dvh` |
+
+Identifying fields (names, IDs, dates ...) are never shown and cannot be used as a filter. Write tools write only to
+new places and run without asking. A call that replaces an earlier result (`overwrite=true`) moves it to the
+recycle bin and needs approval. `folder` is the whole path inside the case (`Fx6/FD`); `folder='FD'` = every FD
+folder.
+
+**Rules live in the tools, not in the prompt.** The system prompt (`prompts/dicom.md`) is a few general lines.
+What a tool must not get wrong is checked by the tool or the harness: values that are not in the data are refused
+with the allowed values; a structure tool without an MHA export says to ask for one; results from several
+structure sets say that they must not be added up; identifying fields are refused.
+
+**Understanding the user's words.** There are no synonym rules in the code. The model matches the user's words
+to the names in the data itself:
+
+- `list_series` shows every plan with its label, date order, fractions planned and folder.
+- Arguments with a known set of values (plan, structure set) carry those values from the data: few values go to
+  the model as a JSON schema enum, and the harness checks every call. A value that is not in the data is not
+  run; the model gets the allowed values back and calls again with the one the user means.
+- `configs/glossary.md` holds the clinic's own vocabulary (fraction = Fx = Fraktion = 分次, FD = delivered dose,
+  FP = predicted / planned dose) and is added to the instructions. Edit it, no code change needed.
 
 **Own code (optional):** for tasks no tool covers, the agent writes a short Python script (`Thought:` + one code
 block). The user reads and approves it; it runs in a bubblewrap sandbox — dataset read-only, writes only to
@@ -372,7 +395,7 @@ there is no network, and limits are 3 GB memory and 300 s.
 ### Automatic tests
 
 ```bash
-~/dicom-env/bin/python tests/run_tests.py     # on the Orin: 67 checks on synthetic data
+~/dicom-env/bin/python tests/run_tests.py     # on the Orin: 86 checks on synthetic data
 ```
 
 - **Anonymization:** identifiers planted in tags, private tags, nested sequences and free text must not appear
@@ -449,6 +472,9 @@ def setup(params):
 
     return Toolset(name="files", tools=[count_files])
 ```
+
+Optional: `my_tool.choices = lambda: {"arg": [allowed values from the data]}` (offered as enum, checked before
+the tool runs) and `Toolset(..., instructions="...")` (text added to the system prompt).
 
 ### Contributions welcome
 

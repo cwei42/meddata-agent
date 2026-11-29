@@ -100,7 +100,8 @@ class Agent:
                     raise ValueError(f"duplicate tool name {t.name}")
                 self.tools[t.name] = t
         self.redactors = [ts.redact for ts in toolsets if ts.redact]
-        self.history = [{"role": "system", "content": system_prompt}]
+        extra = "".join(f"\n\n{ts.instructions.strip()}" for ts in toolsets if ts.instructions.strip())
+        self.history = [{"role": "system", "content": system_prompt + extra}]
         self.log = log or (lambda s: print(s, file=sys.stderr))
         self.trace = trace            # optional file object: one JSON line per event
 
@@ -282,8 +283,15 @@ class Agent:
         self.log(f"  [tool] {name}({', '.join(f'{k}={v!r}' for k, v in args.items())})")
         self.on_event({"type": "tool_call", "name": name, "args": args})
         t = self.tools.get(name)
+        bad = None
+        if t is not None:
+            # values that do not exist in the data are not run: the model gets the allowed values back
+            args, bad = t.check(args)
         sig = (name, json.dumps(args, sort_keys=True))
-        if sig in seen:
+        if bad:
+            res = ToolResult(bad)
+            self._trace(event="not_allowed", name=name, args=args)
+        elif sig in seen:
             # only blocks a repeat when nothing was written in between (a write may make a failed call work)
             res = ToolResult("REPEATED: exactly this call already ran in this answer and nothing has changed "
                              "since - read its result above (it may have been an error). Do not claim it "

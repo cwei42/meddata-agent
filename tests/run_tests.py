@@ -607,6 +607,170 @@ def test_journal(tmp):
     check("journal: the originals can never be moved to the bin", refused and os.path.isfile(orig))
 
 
+def _rt_set(out, label, series_desc="MR daily", date="20240110", plan=False, broken=False, fractions=None):
+    """A small image series (4 slices, origin 0/0/0) and an RTSTRUCT with this label that names it; plan=True adds
+    an RTPLAN (-> structure set) and an RTDOSE (-> plan); broken=True gives those two dangling UID references."""
+    os.makedirs(out)
+    study, for_uid, series = generate_uid(), generate_uid(), generate_uid()
+    sops = []
+    for k in range(4):
+        ds = _file(os.path.join(out, f"IM{k}.dcm"), CTImageStorage)
+        _patient(ds, study, for_uid, "CT")
+        ds.SeriesInstanceUID, ds.SeriesNumber, ds.InstanceNumber = series, 2, k + 1
+        ds.SeriesDescription = series_desc
+        ds.ImagePositionPatient, ds.ImageOrientationPatient = [0, 0, float(k * 3)], [1, 0, 0, 0, 1, 0]
+        ds.PixelSpacing, ds.SliceThickness, ds.Rows, ds.Columns = [1, 1], 3, 16, 16
+        ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
+        ds.BitsAllocated, ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 16, 16, 15, 1
+        ds.RescaleIntercept, ds.RescaleSlope = 0, 1
+        ds.PixelData = np.zeros((16, 16), dtype=np.int16).tobytes()
+        ds.save_as(ds.filename, enforce_file_format=True)
+        sops.append(ds.SOPInstanceUID)
+    rs = _file(os.path.join(out, "RS.dcm"), RTStructureSetStorage)
+    _patient(rs, study, for_uid, "RTSTRUCT")
+    rs.SeriesInstanceUID, rs.SeriesNumber, rs.SeriesDescription = generate_uid(), 9, "structures"
+    rs.StructureSetLabel, rs.StructureSetDate, rs.StructureSetTime = label, date, "090000"
+    rf, st, se = Dataset(), Dataset(), Dataset()
+    rf.FrameOfReferenceUID = for_uid
+    st.ReferencedSOPClassUID, st.ReferencedSOPInstanceUID = "1.2.840.10008.3.1.2.3.1", study
+    se.SeriesInstanceUID, se.ContourImageSequence = series, []
+    st.RTReferencedSeriesSequence, rf.RTReferencedStudySequence = [se], [st]
+    rs.ReferencedFrameOfReferenceSequence = [rf]
+    roi = Dataset()
+    roi.ROINumber, roi.ReferencedFrameOfReferenceUID, roi.ROIName = 1, for_uid, "GTV"
+    rs.StructureSetROISequence = [roi]
+    rs.save_as(rs.filename, enforce_file_format=True)
+    if not plan:
+        return
+    rp = _file(os.path.join(out, "RP.dcm"), "1.2.840.10008.5.1.4.1.1.481.5")
+    _patient(rp, study, for_uid, "RTPLAN")
+    rp.SeriesInstanceUID, rp.SeriesNumber, rp.SeriesDescription = generate_uid(), 10, "plan"
+    rp.RTPlanLabel, rp.RTPlanDate = label, date
+    it = Dataset()
+    it.ReferencedSOPClassUID = RTStructureSetStorage
+    it.ReferencedSOPInstanceUID = generate_uid() if broken else rs.SOPInstanceUID
+    rp.ReferencedStructureSetSequence = [it]
+    if fractions:
+        fg = Dataset()
+        fg.FractionGroupNumber, fg.NumberOfFractionsPlanned = 1, fractions
+        rp.FractionGroupSequence = [fg]
+    rp.save_as(rp.filename, enforce_file_format=True)
+    rd = _file(os.path.join(out, "RD.dcm"), "1.2.840.10008.5.1.4.1.1.481.2")
+    _patient(rd, study, for_uid, "RTDOSE")
+    rd.SeriesInstanceUID, rd.SeriesNumber, rd.SeriesDescription = generate_uid(), 11, "dose"
+    rd.DoseSummationType, rd.DoseUnits, rd.DoseType = "PLAN", "GY", "PHYSICAL"
+    it = Dataset()
+    it.ReferencedSOPClassUID = "1.2.840.10008.5.1.4.1.1.481.5"
+    it.ReferencedSOPInstanceUID = generate_uid() if broken else rp.SOPInstanceUID
+    rd.ReferencedRTPlanSequence = [it]
+    rd.save_as(rd.filename, enforce_file_format=True)
+
+
+def test_choices(tmp):
+    """Allowed values from the data (enum, check, list back to the model); whole folder paths; FD / FP plans."""
+    import json as _json
+    from harness import Agent, Toolset, tool
+    ran = []
+
+    @tool("pick", "x", {"type": "object", "properties": {"plan": {"type": "string"}, "big": {"type": "string"}}})
+    def pick(plan=None, big=None):
+        ran.append((plan, big))
+        return f"ok {plan} {big}"
+    pick.choices = lambda: {"plan": ["Fx1", "Fx6 FD", "Fx6 FP"], "big": [f"v{i}" for i in range(50)]}
+    sch = pick.schema()["function"]["parameters"]["properties"]
+    check("choices: few values are offered as enum, many are not",
+          sch["plan"].get("enum") == ["Fx1", "Fx6 FD", "Fx6 FP"] and "enum" not in sch["big"], str(sch))
+    a, err = pick.check({"plan": "fx6 fd, FX6  FP"})
+    check("choices: case / spaces do not matter, comma lists are allowed",
+          err is None and a["plan"] == "Fx6 FD,Fx6 FP", f"{a} {err}")
+
+    class Stub:
+        def __init__(self, replies):
+            self.replies, self.msgs = list(replies), None
+
+        def chat(self, msgs, schemas):
+            self.msgs = msgs
+            r = self.replies.pop(0)
+            return r if isinstance(r, dict) else {"content": r}
+
+    def call(**args):
+        return {"content": "", "tool_calls": [{"id": "1", "type": "function", "function": {
+            "name": "pick", "arguments": _json.dumps(args)}}]}
+
+    m = Stub([call(plan="Fraction 6 delivered"), call(plan="Fx6 FD"), "done"])
+    Agent(m, [Toolset("t", [pick], instructions="FD = delivered dose")], "sys").ask("delivered dose of fraction 6")
+    tools_out = [x["content"] for x in m.msgs if x.get("role") == "tool"]
+    check("choices: a value not in the data is not run; the model gets the values and picks one itself",
+          ran == [("Fx6 FD", None)] and tools_out[0].startswith("NOT RUN") and "Fx6 FD, Fx6 FP" in tools_out[0],
+          f"{ran} {tools_out[:1]}")
+    check("choices: toolset instructions (glossary) are added to the system prompt",
+          m.msgs[0]["content"].endswith("FD = delivered dose"), m.msgs[0]["content"][-60:])
+
+    # a baseline plan, FD / FP folders inside a fraction folder, and a fraction with broken UID references
+    from toolsets import dicom
+    case = os.path.join(tmp, "case_fdfp")
+    o = os.path.join(case, "original")
+    _rt_set(os.path.join(o, "Plan"), "AKZ01_NSCLC_35x2Gy", date="20240101", plan=True, fractions=35)
+    _rt_set(os.path.join(o, "Fx6", "FD"), "AKZ01_FX6_ADAPT", date="20240110", plan=True)
+    _rt_set(os.path.join(o, "Fx6", "FP"), "AKZ01_FX6_ADAPT", date="20240110", plan=True)
+    _rt_set(os.path.join(o, "Fx12"), "AKZ01_FX12_ADAPT", date="20240117", plan=True, broken=True)
+    ts = dicom.setup({"folder": case})
+    t = {x.name: x for x in ts.tools}
+    ls = t["list_series"].call({}).text
+    line = lambda mod, fol: next((x for x in ls.split("\n") if f"| {mod} |" in x and f"folder={fol}" in x), "")
+    sid = lambda mod, fol: line(mod, fol).split(" | ")[0]
+    check("folders: the whole path is shown (Fx6/FD, Fx6/FP)", "folder=Fx6/FD" in ls and "folder=Fx6/FP" in ls, ls)
+    names = t["list_series"].allowed_values()["plan"]
+    check("plans: named after their own label, same label told apart by folder (no naming rules)",
+          sorted(names) == ["AKZ01_FX12_ADAPT", "AKZ01_FX6_ADAPT FD", "AKZ01_FX6_ADAPT FP", "AKZ01_NSCLC_35x2Gy"],
+          str(names))
+    check("plans: image, structure set, plan and dose of FD linked by UID references",
+          all("plan=AKZ01_FX6_ADAPT FD" in line(m_, "Fx6/FD") for m_ in ("CT", "RTSTRUCT", "RTPLAN", "RTDOSE")), ls)
+    check("plans: ordered by date, day relative to the first plan, fractions planned from the RT plan",
+          "AKZ01_NSCLC_35x2Gy: #1, day +0, label 'AKZ01_NSCLC_35x2Gy', 35 fractions planned" in ls
+          and "AKZ01_FX12_ADAPT: #4, day +16" in ls, ls)
+    d12 = _json.loads(t["get_series_details"].call({"series_id": sid("RTDOSE", "Fx12")}).text)
+    p12 = _json.loads(t["get_series_details"].call({"series_id": sid("RTPLAN", "Fx12")}).text)
+    check("plans: broken UID references -> weaker evidence, named (same label, same frame of reference)",
+          d12.get("plan") == "AKZ01_FX12_ADAPT" and d12.get("plan_found_by") == "same frame of reference"
+          and p12.get("plan_found_by") == "same label as the structure set"
+          and any("broken" in x for x in d12.get("references", [])), f"{d12} {p12}")
+    rs6 = _json.loads(t["get_series_details"].call({"series_id": sid("RTSTRUCT", "Fx6/FD")}).text)
+    check("details: what references a series is shown (structure set <- plan)",
+          any(sid("RTPLAN", "Fx6/FD") in x for x in rs6.get("referenced_by", [])), str(rs6))
+    tg = _json.loads(t["get_series_details"].call({"series_id": sid("RTPLAN", "Plan"),
+                                                   "tags": "RTPlanLabel, PatientName, FractionGroupSequence"}).text)
+    check("details: any DICOM field by keyword; person names never shown; sequences summarised",
+          tg.get("RTPlanLabel") == "AKZ01_NSCLC_35x2Gy" and "not shown" in tg.get("PatientName", "")
+          and str(tg.get("FractionGroupSequence", "")).startswith("sequence of 1"), str(tg))
+    wh = t["list_series"].call({"where": "DoseSummationType=PLAN"}).text
+    check("list_series: where= filters on any header field; identifying fields refused",
+          wh.startswith("4 series (4 RTDOSE)") and
+          t["list_series"].call({"where": "PatientName=MUSTER"}).text.startswith("NOT RUN"), wh[:80])
+    fd = t["list_series"].call({"folder": "FD"}).text
+    check("folders: folder='FD' = only the FD folders",
+          "folder=Fx6/FD" in fd and "folder=Fx6/FP" not in fd and "folder=Fx12" not in fd, fd)
+    dry = t["export_mha"].call({"scope": "AKZ01_FX6_ADAPT FD"}).text
+    check("export: scope=<plan> exports only that plan",
+          "RTSTRUCTs to convert: 1" in dry and "scope: AKZ01_FX6_ADAPT FD (4 series)" in dry, dry)
+    bad = t["export_mha"].call({"scope": "delivered"}).text
+    check("export: an unknown scope is not run and lists plans and folders",
+          bad.startswith("NOT RUN") and "AKZ01_FX6_ADAPT FD" in bad and "Fx6/FP" in bad, bad)
+    check("tools: general structure tools replace the special ones",
+          {"measure_structures", "structure_op", "transform_images"} <= set(t) and
+          not {"structure_stats", "structure_values", "merge_structures", "expand_structure", "crop_to_structure",
+               "resample_images"} & set(t), str(sorted(t)))
+    check("glossary: FD / FP vocabulary is part of the dicom instructions", "FD = delivered dose" in ts.instructions)
+    a_, bad_ = t["list_structures"].check({"series_id": "akz01_fx6_adapt fd"})
+    ls_fd = t["list_structures"].call(a_).text
+    check("list_structures: a plan name selects its RTSTRUCT (case-insensitive), result names the set",
+          not bad_ and ls_fd.startswith("1 structures:") and f"[{sid('RTSTRUCT', 'Fx6/FD')} AKZ01_FX6_ADAPT FD]" in ls_fd
+          and "GTV" in ls_fd, f"{bad_} {ls_fd}")
+    _, bad_ = t["list_structures"].check({"series_id": "Fraction 6"})
+    check("list_structures: an unknown name is not run and lists the plan names",
+          bool(bad_) and "AKZ01_FX6_ADAPT FD" in bad_, str(bad_))
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="orin_tests_")
     print(f"orin-agent regression tests (synthetic data) in {tmp}")
@@ -614,7 +778,7 @@ def main():
                      ("layout", lambda: test_layout(tmp)), ("structures", test_structures),
                      ("German structure names", test_german_names),
                      ("anonymizer: empty attributes", test_empty_stays_empty),
-                     ("harness", test_harness_text), ("structure classes", test_structure_categories), ("UID dictionary", test_uids), ("operation log", lambda: test_journal(tmp)),
+                     ("harness", test_harness_text), ("structure classes", test_structure_categories), ("UID dictionary", test_uids), ("operation log", lambda: test_journal(tmp)), ("allowed values, folders, FD/FP", lambda: test_choices(tmp)),
                      ("command-line tools", test_cli),
                      ("identifiers and names", lambda: test_identifiers_and_names(tmp)),
                      ("thinking mode", test_thinking_harness)]:

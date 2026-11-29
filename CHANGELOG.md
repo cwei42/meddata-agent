@@ -4,6 +4,41 @@ All notable changes are listed here. The project follows [Semantic Versioning](h
 MAJOR for incompatible changes to data layout or tools, MINOR for new functions, PATCH for fixes.
 Each release is a git tag `vX.Y.Z`; the deployed version and commit are recorded in every result.
 
+## [0.13.0] - 2026-11-29
+
+### Added
+- **Allowed values from the data** (`Tool.choices`): the harness offers them to the model (JSON schema enum when
+  there are at most 40) and checks every call. A value that is not in the data is not run; the model gets the
+  allowed values back and picks the one the user means. No synonym rules in the code.
+- dicom: `plan` (list_series) and `structure_set` (structure tools) use it with the plan names of the case.
+- **Clinic vocabulary** `configs/glossary.md` (fraction = Fx = Fraktion = 分次, FD = delivered dose,
+  FP = predicted / planned dose), added to the instructions (`Toolset.instructions`).
+- `export_mha scope=`: export only some plans, a folder (`Fx6/FD`, or `FD` = all FD folders) or series ids;
+  RTSTRUCTs bring the image series they name.
+
+### Changed
+- `folder` is the whole path inside the case (`Fx6/FD`), not only the top folder. `folder='FD'` matches every
+  folder with that name; with no match the folders are listed.
+- Plans with the same structure set label in different folders get the folder that tells them apart
+  (`AKZ01_FX6_ADAPT FD`, `AKZ01_FX6_ADAPT FP`).
+- **Plans from DICOM references** (`toolsets/dicom/case.py`): UID references first (structure set -> image,
+  RT plan -> structure set, dose -> plan, record -> plan, SEG -> image); where a reference is missing, weaker
+  evidence is used and named (same label, same frame of reference, same image origin, same folder); ties are left
+  open. RT plans without a structure set are plans of their own. No vendor naming rules any more (no `Fx..`
+  parsing, no 'baseline' word): plans are named after their own label and listed ordered by date with the day
+  after the first plan and the fractions planned.
+- **General tools instead of special ones:** `measure_structures` replaces `structure_stats` and
+  `structure_values`; `structure_op` (union / intersection / minus / expand) replaces `merge_structures` and
+  `expand_structure`; `transform_images` (crop / resample) replaces `crop_to_structure` and `resample_images`.
+  `list_series where=` filters on any header field, `get_series_details tags=` reads any DICOM field and shows
+  what references a series. Identifying fields are never shown and cannot be filtered on.
+- **Rules moved from the prompt into the tools:** `prompts/dicom.md` is now a few general lines. Tools say
+  themselves when an MHA export is missing (ask the user), when results come from several plans (never add up),
+  and when no series matches (which filters, try fewer).
+- `list_structures` takes a plan name as well as an RTSTRUCT id (allowed values checked like `structure_set`);
+  the result names its structure set. On PUMA the model had called it with a plan name and failed first.
+- 19 new tests (86).
+
 ## [0.12.2] - 2026-11-27
 
 ### Added
