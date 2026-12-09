@@ -75,6 +75,15 @@ def setup(params):
     folder_of, in_folder, head = C.folder, C.in_folder, C.head
     rts = [r["id"] for r in rows if r["modality"] == "RTSTRUCT"]
 
+    nd = res.get("non_dicom_by_folder") or {}
+    not_dicom_note = ""
+    if nd:
+        items = sorted(nd.items(), key=lambda kv: -sum(kv[1].values()))
+        not_dicom_note = (f"\nnot DICOM (not read, no tool works on them): {sum(sum(v.values()) for v in nd.values())} "
+                          "files - " + "; ".join(
+                              f"{redact(f)}: " + ", ".join(f"{n} {e}" for e, n in sorted(v.items(), key=lambda x: -x[1]))
+                              for f, v in items[:10]) + (" ..." if len(items) > 10 else ""))
+
     def own_refs(sid):
         """Image series an RTSTRUCT names by UID."""
         return C.refs_to(sid, "image")
@@ -98,7 +107,7 @@ def setup(params):
         el = ds.data_element(kw) if kw in ds else None
         if el is None:
             return None
-        if kw in CM.ID_FIELDS or el.VR == "PN":
+        if CM.identifying(kw, el.VR):
             return "(present - identifying, value not shown; use check_identifiers)"
         if el.VR == "SQ":
             items = list(el.value or [])
@@ -140,13 +149,18 @@ def setup(params):
                     mods |= MOD_ALIASES.get(k, {k})
         conds = []
         for c_ in [x for x in str(where or "").split(";") if x.strip()]:
-            kw, _, val = c_.partition("=")
-            kw = kw.strip()
+            kw, eq, val = c_.partition("=")
+            kw, val = kw.strip(), val.strip()
             if not pydicom.datadict.tag_for_keyword(kw):
                 return f"NOT RUN: '{kw}' is not a DICOM keyword (e.g. Manufacturer, ImageType, SliceThickness)"
-            if kw in CM.ID_FIELDS or pydicom.datadict.dictionary_VR(pydicom.datadict.tag_for_keyword(kw)) == "PN":
-                return f"NOT RUN: {kw} identifies people - it cannot be used as a filter (use check_identifiers)"
-            conds.append((kw, val.strip().lower()))
+            if CM.identifying(kw):
+                return f"NOT RUN: {kw} can identify people - it cannot be used as a filter (use check_identifiers)"
+            if pydicom.datadict.dictionary_VR(pydicom.datadict.tag_for_keyword(kw)) == "SQ":
+                return (f"NOT RUN: {kw} is a sequence and cannot be filtered; read it with get_series_details "
+                        f"tags='{kw}'")
+            if not eq or not val:
+                return f"NOT RUN: '{c_.strip()}' has no value - write {kw}=<text>, e.g. 'Manufacturer=ViewRay'"
+            conds.append((kw, val.lower()))
         wanted = set(x.strip() for x in str(plan or "").split(",") if x.strip())
         exact_folder = bool(folder) and any(in_folder(folder_of(r["id"]), folder) for r in rows)
         out, ids = [], []
@@ -182,6 +196,7 @@ def setup(params):
                        f"{' / ' + prot if prot else ''} | {size}"
                        f"{' | thick=' + r['slice_thickness'] if r['slice_thickness'] else ''}"
                        f" | plan={pl or '?'}{' | refs=' + ','.join(refs) if refs else ''} | folder={fol}"
+                       f"{' | ' + r['part'] if r.get('part') else ''}"
                        f"{' | PHI-flag' if r['phi_in_text'] else ''}")
         if not out:
             used = [k for k, v in (("modality", modality), ("category", category), ("text", text),
@@ -204,7 +219,7 @@ def setup(params):
                       "\n".join("  " + C.describe_plan(p_) + f", {len([x for x in C.members(p_) if x in ids])} "
                                  f"series" for p_ in order[:60]) +
                       (f"\n  ({unassigned} series without a plan: plan=?)" if unassigned else ""))
-        return head_ + "\n" + "\n".join(out[:80]) + more
+        return head_ + "\n" + "\n".join(out[:80]) + more + not_dicom_note
 
     @tool("get_series_details",
           "Header fields of one series: technical fields (TR/TE, slice thickness, orientation, kVp, kernel ...), "
@@ -538,7 +553,9 @@ def setup(params):
         refs = {"*": reference_series_id} if reference_series_id else {}
         err = O.check_output(root, mha_dir) if dry_run is not False else prepare_out(mha_dir, overwrite)
         if dry_run is not False:
-            return E.describe([r for r in rows if only is None or r["id"] in only], mha_dir) + \
+            return E.describe([r for r in rows if only is None or r["id"] in only], mha_dir, root=root, files=files,
+                              inst_by_path=C.inst_by_path, references=refs,
+                              reference_modality=None if mod == "AUTO" else mod) + \
                 (f"\nscope: {scope} ({len(only)} series)" if only else "") + \
                 f"\nreference for RTSTRUCT: {'each its own series' if mod == 'AUTO' else mod + ' of the same plan'}" + \
                 (f" (fallback {reference_series_id})" if refs else "") + \
@@ -630,6 +647,10 @@ def setup(params):
                 dose_by_plan.setdefault(p_, []).append(r["id"])
     dose_by_plan = {k: v[0] for k, v in dose_by_plan.items() if len(v) == 1}
 
+    def own_structure_set(sid):
+        """The structure set of the plan a series belongs to, or None (a plan can be an RT plan of its own)."""
+        return next((p_ for p_ in C.plan_of.get(sid, []) if by_id.get(p_, {}).get("modality") == "RTSTRUCT"), None)
+
     @tool("measure_structures",
           "Measure structures. Without image_series_id: volume (ml), centroid, extent, number of parts. With an "
           "image: HU statistics inside each structure; with an RTDOSE: dose metrics (Dmean, D98/D95/D50/D2, Vx). "
@@ -648,10 +669,10 @@ def setup(params):
         if img.lower() in ("plan_dose", "dose", "own_dose", "rtdose"):
             img = lambda s_: dose_by_plan.get(s_["rtstruct"])
         elif img in by_id and by_id[img]["modality"] == "RTDOSE" and not structure_set:
-            same = C.plan_of.get(img, [])[:1]
+            same = own_structure_set(img)
             if same:
-                structure_set = same[0]
-                note = f"(dose {img} is from {plan_label(img)}: used with its structure set {same[0]})\n"
+                structure_set = same
+                note = f"(dose {img} is from {plan_label(img)}: used with its structure set {same})\n"
         v = tuple(float(x) for x in str(v_levels or "").split(",") if x.strip())
         out = guarded(lambda ex: OPS.values(ex, select, img or None, patient, v_levels=v))(
             structure_set=structure_set)
@@ -725,19 +746,20 @@ def setup(params):
            "required": ["select", "dose_series_id"]}, read_only=False)
     def export_dvh(select, dose_series_id, structure_set=None, patient=None):
         if not structure_set and dose_series_id in by_id:
-            same = C.plan_of.get(dose_series_id, [])[:1]
-            structure_set = same[0] if same else None
+            structure_set = own_structure_set(dose_series_id)
         return guarded(lambda ex: OPS.write_dvh(ex, derived_dir, select, dose_series_id, patient))(
             structure_set=structure_set)
 
     # allowed values from the data: offered to the model (enum) and checked by the harness before a tool runs
     list_series.choices = lambda: {"plan": plan_names()}
+    list_series.multi = ("plan",)
     list_structures.choices = lambda: {"series_id": plan_names() + sorted(rts)}
     structure_tools = [measure_structures, compare_structures, structure_op, make_labelmap, transform_images,
                        export_dvh]
     for t_ in structure_tools:
         if "structure_set" in t_.parameters.get("properties", {}):
             t_.choices = lambda: {"structure_set": plan_names() + sorted(rts)}
+            t_.multi = ("structure_set",)
     gl = params.get("glossary") or os.path.join(os.path.dirname(os.path.dirname(HERE_DIR)), "configs", "glossary.md")
     glossary = open(gl, encoding="utf-8").read() if os.path.isfile(gl) else ""
 

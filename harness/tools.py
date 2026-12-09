@@ -40,6 +40,8 @@ class Tool:
     # allowed values per argument, read from the data when the model is asked: () -> {arg: [values]}.
     # Few values are offered as a JSON schema enum; every call is checked against them (see check()).
     choices: Optional[Callable[[], dict]] = None
+    # arguments of choices that take several values, comma-separated (no enum for them: an enum allows one value)
+    multi: tuple = ()
 
     def allowed_values(self):
         if not self.choices:
@@ -60,7 +62,7 @@ class Tool:
             if v in (None, "") or not isinstance(v, (str, int, float)):
                 continue
             canon = {_norm(x): x for x in vals}
-            parts = [p.strip() for p in str(v).split(",") if p.strip()]
+            parts = [p.strip() for p in str(v).split(",") if p.strip()] if k in self.multi else [str(v).strip()]
             bad = [p for p in parts if _norm(p) not in canon]
             if not bad:
                 out[k] = ",".join(dict.fromkeys(canon[_norm(p)] for p in parts))
@@ -68,9 +70,10 @@ class Tool:
             if not vals:
                 return args, f"NOT RUN: {k}='{v}' - there are no values for {k} in this data. Leave {k} out."
             listing = ", ".join(map(str, vals[:80])) + (f" ... ({len(vals)} in all)" if len(vals) > 80 else "")
+            several = " (several: comma-separated)" if k in self.multi else " (one value)"
             return args, (f"NOT RUN: {k}='{bad[0]}' is not one of the values in this data. Values for {k}: "
-                          f"{listing}. Call again with the value the user means (several: comma-separated); if "
-                          f"none fits, ask the user.")
+                          f"{listing}. Call again with the value the user means{several}; if none fits, ask "
+                          f"the user.")
         return out, None
 
     def needs_no_confirm(self, args):
@@ -89,7 +92,12 @@ class Tool:
         if allowed:
             props = dict(params.get("properties", {}))
             for k, vals in allowed.items():
-                if k in props and vals and len(vals) <= ENUM_MAX and props[k].get("type") == "string":
+                if not (k in props and vals and len(vals) <= ENUM_MAX and props[k].get("type") == "string"):
+                    continue
+                if k in self.multi:
+                    desc = props[k].get("description", "")
+                    props[k] = {**props[k], "description": f"{desc} Values: {', '.join(map(str, vals))}".strip()}
+                else:
                     props[k] = {**props[k], "enum": list(vals)}
             params = {**params, "properties": props}
         return {"type": "function", "function": {

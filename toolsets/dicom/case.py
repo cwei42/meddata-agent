@@ -19,6 +19,7 @@ import posixpath
 import re
 
 import pydicom
+import pydicom.datadict
 
 ID_FIELDS = {"PatientName", "PatientID", "OtherPatientIDs", "OtherPatientNames", "PatientBirthDate", "PatientSex",
              "PatientAge", "PatientAddress", "PatientTelephoneNumbers", "PatientMotherBirthName", "AccessionNumber",
@@ -27,12 +28,56 @@ ID_FIELDS = {"PatientName", "PatientID", "OtherPatientIDs", "OtherPatientNames",
              "StudyDate", "SeriesDate", "AcquisitionDate", "ContentDate", "StructureSetDate", "RTPlanDate",
              "InstanceCreationDate", "StudyTime", "SeriesTime", "AcquisitionTime", "ContentTime",
              "StudyID", "IssuerOfPatientID", "PatientComments", "RequestingPhysician", "ScheduledPerformingPhysicianName",
-             "NameOfPhysiciansReadingStudy", "PerformingPhysicianIdentificationSequence"}
+             "NameOfPhysiciansReadingStudy", "PerformingPhysicianIdentificationSequence",
+             "OtherPatientIDsSequence", "PatientBirthTime", "PatientBirthName", "EthnicGroup", "PatientWeight",
+             "PatientSize", "Occupation", "AdditionalPatientHistory", "MedicalRecordLocator", "MilitaryRank",
+             "BranchOfService", "CountryOfResidence", "RegionOfResidence", "PatientReligiousPreference",
+             "PatientInsurancePlanCodeSequence", "ReferencedPatientSequence", "ResponsiblePerson",
+             "ResponsibleOrganization", "InstitutionalDepartmentName", "InstitutionCodeSequence", "AdmissionID",
+             "IssuerOfAdmissionID", "RequestingService", "PatientState", "PregnancyStatus",
+             "PatientPrimaryLanguageCodeSequence", "PersonName", "PersonAddress", "PersonTelephoneNumbers",
+             "PersonIdentificationCodeSequence", "ContentCreatorName", "DeviceUID"}
+DATE_VRS = {"DA", "DT", "TM"}         # dates and times identify too (exact dates are never shown)
+
+
+def identifying(kw, vr=None):
+    """True for a field the model must never see or filter on: listed fields, person names, dates and times."""
+    if kw in ID_FIELDS:
+        return True
+    if vr is None:
+        try:
+            vr = pydicom.datadict.dictionary_VR(pydicom.datadict.tag_for_keyword(kw))
+        except Exception:
+            vr = ""
+    return vr == "PN" or vr in DATE_VRS
 
 
 def _s(ds, kw):
     v = ds.get(kw)
     return "" if v is None else str(v).strip()
+
+
+def contour_planes(ds):
+    """Positions (z, 0.1 mm) of the contour planes of an RTSTRUCT dataset."""
+    out = set()
+    for roi in ds.get("ROIContourSequence", []):
+        for c in roi.get("ContourSequence", []):
+            d = c.get("ContourData")
+            if d is not None and len(d) >= 3:
+                out.add(round(float(d[2]), 1))
+    return out
+
+
+def geometry_match(planes, slice_zs, tol=0.2):
+    """Do the contour planes lie on the slices of an image series? Returns (ok, 'n of m planes on its slices').
+    Used only where UID references do not link a structure set to its image (anonymizers often rewrite them)."""
+    zs = sorted(z for z in slice_zs if z is not None)
+    if len(planes) < 5 or len(zs) < 5 or len({round(z, 2) for z in zs}) < len(zs):
+        return False, ""
+    # a plane or two beyond the image (body / couch contours drawn one slice further) still fits
+    on = sum(1 for p in planes if any(abs(p - z) <= tol for z in zs))
+    ok = on >= 0.95 * len(planes)
+    return ok, f"{on} of {len(planes)} contour planes lie on its slices"
 
 
 class Case:
@@ -113,6 +158,23 @@ class Case:
                 return d[:8], _s(ds, t_kw)[:6]
         return "", ""
 
+    def geometry_images(self, rt):
+        """Image series of the same patient whose slices the contours of an RTSTRUCT lie on: {sid: how}."""
+        if not hasattr(self, "_geo"):
+            self._geo = {}
+        if rt not in self._geo:
+            planes, out = contour_planes(self.head(rt)), {}
+            for r in self.rows:
+                if (r["patient"] != self.by_id[rt]["patient"] or r["modality"] not in ("CT", "MR", "PT")
+                        or r["category"] not in ("image", "derived_image")):
+                    continue
+                zs = [self.inst_by_path.get(p, {}).get("slice_z") for p in self.files[r["id"]]]
+                ok, how = geometry_match(planes, zs)
+                if ok:
+                    out[r["id"]] = how
+            self._geo[rt] = out
+        return self._geo[rt]
+
     # ------------------------------------------------------------------ references (UID only)
     def _build_refs(self):
         for r in self.rows:
@@ -166,7 +228,16 @@ class Case:
         for img, ps in named.items():
             near = self._tie(img, ps) if len(ps) > 1 else ps
             self._assign(img, near or ps, "UID reference" if len(ps) == 1 or near else "UID reference (shared)")
-        # RT plans: UID > same label > same folder; none -> a plan of its own
+        # structure sets whose image reference is broken: the image their contours lie on (geometry)
+        for rt in rts:
+            if self.refs_to(rt, "image"):
+                continue
+            hit = [img for img in self.geometry_images(rt) if img not in self.plan_of]
+            hit = self._tie(rt, hit) if len(hit) > 1 else hit
+            if hit:
+                named.setdefault(hit[0], []).append(rt)
+                self._assign(hit[0], [rt], "same geometry (" + self.geometry_images(rt)[hit[0]] + ")")
+        # RT plans: UID > same frame of reference > same label > same folder; none -> a plan of its own
         labels = {rt: _s(self.head(rt), "StructureSetLabel").upper() for rt in rts}
         for r in rows:
             sid = r["id"]
@@ -175,6 +246,12 @@ class Case:
             st = [x for x in self.refs_to(sid, "structures") if x in rts]
             if st:
                 self._assign(sid, st[:1], "UID reference")
+                continue
+            fr = _s(self.head(sid), "FrameOfReferenceUID")
+            hit = self._tie(sid, [rt for rt in rts if fr and self.frame_of_reference(rt) == fr
+                                  and self.by_id[rt]["patient"] == r["patient"]])
+            if hit:
+                self._assign(sid, hit, "same frame of reference as the structure set")
                 continue
             lab = _s(self.head(sid), "RTPlanLabel").upper()
             hit = self._tie(sid, [rt for rt in rts if lab and labels[rt] == lab

@@ -4,6 +4,29 @@ All notable changes are listed here. The project follows [Semantic Versioning](h
 MAJOR for incompatible changes to data layout or tools, MINOR for new functions, PATCH for fixes.
 Each release is a git tag `vX.Y.Z`; the deployed version and commit are recorded in every result.
 
+## [0.14.0] - 2026-12-09
+
+First run on a CBCT case (anonymized, Elekta XVI export with 4D CT, raw projections and rewritten UIDs).
+
+### Added
+- **4D series split:** a SeriesInstanceUID with several images per slice position (all phases of a 4D CT in one
+  series) is split by the first header field that gives each part one image per position (TemporalPositionIndex,
+  SeriesDescription, AcquisitionNumber, TriggerTime, EchoNumbers); each phase is its own series and is exported.
+- **Files that are not DICOM** are listed by folder and extension at the end of `list_series` (they were skipped
+  silently, e.g. raw CBCT projections).
+- **Structure set without its image (rewritten UIDs):** the image series whose slices the contours lie on (95 % of
+  the contour planes) is used, named "same geometry"; the MHA export accepts it although the frame of reference
+  differs. RT plans join the structure set with the same frame of reference before the same label.
+- The export dry run uses the same choice of reference as the export: it says which image each RTSTRUCT goes on and
+  why, or why it will be skipped.
+
+### Fixed (code review of 0.13.0)
+- `where=` / `tags=` never show or filter on identifying fields: more fields, every date / time, no sequences;
+  `where=` refuses a condition without a value.
+- A dose whose plan has no structure set no longer fails the structure tools.
+- Arguments that take several values (`plan`, `structure_set`) list their values in the text instead of a one-value
+  enum; single-value arguments (`list_structures`) refuse comma lists.
+
 ## [0.13.0] - 2026-11-29
 
 ### Added

@@ -672,17 +672,23 @@ def test_choices(tmp):
     from harness import Agent, Toolset, tool
     ran = []
 
-    @tool("pick", "x", {"type": "object", "properties": {"plan": {"type": "string"}, "big": {"type": "string"}}})
-    def pick(plan=None, big=None):
+    @tool("pick", "x", {"type": "object", "properties": {"plan": {"type": "string"}, "big": {"type": "string"},
+                                                         "one": {"type": "string"}}})
+    def pick(plan=None, big=None, one=None):
         ran.append((plan, big))
         return f"ok {plan} {big}"
-    pick.choices = lambda: {"plan": ["Fx1", "Fx6 FD", "Fx6 FP"], "big": [f"v{i}" for i in range(50)]}
+    pick.choices = lambda: {"plan": ["Fx1", "Fx6 FD", "Fx6 FP"], "big": [f"v{i}" for i in range(50)],
+                            "one": ["a", "b"]}
+    pick.multi = ("plan",)
     sch = pick.schema()["function"]["parameters"]["properties"]
-    check("choices: few values are offered as enum, many are not",
-          sch["plan"].get("enum") == ["Fx1", "Fx6 FD", "Fx6 FP"] and "enum" not in sch["big"], str(sch))
+    check("choices: few single values are offered as enum, many are not; list arguments get them in the text",
+          sch["one"].get("enum") == ["a", "b"] and "enum" not in sch["big"] and "enum" not in sch["plan"]
+          and "Values: Fx1, Fx6 FD, Fx6 FP" in sch["plan"].get("description", ""), str(sch))
     a, err = pick.check({"plan": "fx6 fd, FX6  FP"})
-    check("choices: case / spaces do not matter, comma lists are allowed",
+    check("choices: case / spaces do not matter, comma lists are allowed where the argument takes several",
           err is None and a["plan"] == "Fx6 FD,Fx6 FP", f"{a} {err}")
+    _, err = pick.check({"one": "a,b"})
+    check("choices: a comma list for a single-value argument is not run", bool(err) and "(one value)" in err, str(err))
 
     class Stub:
         def __init__(self, replies):
@@ -731,9 +737,9 @@ def test_choices(tmp):
           and "AKZ01_FX12_ADAPT: #4, day +16" in ls, ls)
     d12 = _json.loads(t["get_series_details"].call({"series_id": sid("RTDOSE", "Fx12")}).text)
     p12 = _json.loads(t["get_series_details"].call({"series_id": sid("RTPLAN", "Fx12")}).text)
-    check("plans: broken UID references -> weaker evidence, named (same label, same frame of reference)",
+    check("plans: broken UID references -> weaker evidence, named (same frame of reference)",
           d12.get("plan") == "AKZ01_FX12_ADAPT" and d12.get("plan_found_by") == "same frame of reference"
-          and p12.get("plan_found_by") == "same label as the structure set"
+          and p12.get("plan_found_by") == "same frame of reference as the structure set"
           and any("broken" in x for x in d12.get("references", [])), f"{d12} {p12}")
     rs6 = _json.loads(t["get_series_details"].call({"series_id": sid("RTSTRUCT", "Fx6/FD")}).text)
     check("details: what references a series is shown (structure set <- plan)",
@@ -747,6 +753,16 @@ def test_choices(tmp):
     check("list_series: where= filters on any header field; identifying fields refused",
           wh.startswith("4 series (4 RTDOSE)") and
           t["list_series"].call({"where": "PatientName=MUSTER"}).text.startswith("NOT RUN"), wh[:80])
+    nr = [t["list_series"].call({"where": w}).text for w in
+          ("Manufacturer", "DoseSummationType=", "OtherPatientIDsSequence=4711", "StructureSetDate=2024",
+           "PatientWeight=70", "FractionGroupSequence=1")]
+    check("list_series: where= refuses no value, identifying fields, dates and sequences",
+          all(x.startswith("NOT RUN") for x in nr), " / ".join(x[:50] for x in nr))
+    tg2 = _json.loads(t["get_series_details"].call({"series_id": sid("RTPLAN", "Plan"),
+                                                    "tags": "RTPlanDate, PatientSex, RTPlanLabel"}).text)
+    check("details: dates and other identifying fields are never shown",
+          "not shown" in tg2.get("RTPlanDate", "") and "not shown" in tg2.get("PatientSex", "")
+          and tg2.get("RTPlanLabel") == "AKZ01_NSCLC_35x2Gy", str(tg2))
     fd = t["list_series"].call({"folder": "FD"}).text
     check("folders: folder='FD' = only the FD folders",
           "folder=Fx6/FD" in fd and "folder=Fx6/FP" not in fd and "folder=Fx12" not in fd, fd)
@@ -771,6 +787,101 @@ def test_choices(tmp):
           bool(bad_) and "AKZ01_FX6_ADAPT FD" in bad_, str(bad_))
 
 
+def _ct(out, n, z0, series, study, for_uid, desc, name="CT"):
+    """n CT slices at z0, z0+3, ... in folder out (series / FoR given, so phases can share one series)."""
+    os.makedirs(out, exist_ok=True)
+    for k in range(n):
+        ds = _file(os.path.join(out, f"{name}{k}.dcm"), CTImageStorage)
+        _patient(ds, study, for_uid, "CT")
+        ds.SeriesInstanceUID, ds.SeriesNumber, ds.InstanceNumber = series, 2, k + 1
+        ds.SeriesDescription = desc
+        ds.ImagePositionPatient, ds.ImageOrientationPatient = [0, 0, float(z0 + k * 3)], [1, 0, 0, 0, 1, 0]
+        ds.PixelSpacing, ds.SliceThickness, ds.Rows, ds.Columns = [1, 1], 3, 16, 16
+        ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
+        ds.BitsAllocated, ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 16, 16, 15, 1
+        ds.RescaleIntercept, ds.RescaleSlope = 0, 1
+        ds.PixelData = np.zeros((16, 16), dtype=np.int16).tobytes()
+        ds.save_as(ds.filename, enforce_file_format=True)
+
+
+def test_cbct_like(tmp):
+    """4D phases in one series, non-DICOM projections, structure set with rewritten UIDs (geometry, frame of reference)."""
+    import json as _json
+    from toolsets import dicom
+    case = os.path.join(tmp, "case_cbct")
+    o = os.path.join(case, "original", "pat")
+    study = generate_uid()
+    # 4D CT: two phases share ONE SeriesInstanceUID, told apart only by SeriesDescription
+    s4, f4 = generate_uid(), generate_uid()
+    _ct(os.path.join(o, "4DCT"), 6, 0, s4, study, f4, "Thorax RPM 0%", "A")
+    _ct(os.path.join(o, "4DCT"), 6, 0, s4, study, f4, "Thorax RPM 50%", "B")
+    # raw projections that are not DICOM
+    os.makedirs(os.path.join(o, "IMAGES"))
+    for k in range(3):
+        open(os.path.join(o, "IMAGES", f"p{k}.his"), "wb").write(b"\0" * 64)
+    # planning CT (own FoR) and a structure set whose UIDs were rewritten: image reference broken, other FoR,
+    # contours on the CT's slices; an RT plan in another folder with another label but the structure set's FoR
+    sct, fct, frs = generate_uid(), generate_uid(), generate_uid()
+    _ct(os.path.join(o, "CT_SET", "ct"), 8, 100, sct, study, fct, "Thorax nativ")
+    rs = _file(os.path.join(o, "CT_SET", "rs", "RS.dcm"), RTStructureSetStorage)
+    os.makedirs(os.path.dirname(rs.filename))
+    _patient(rs, study, frs, "RTSTRUCT")
+    rs.SeriesInstanceUID, rs.SeriesNumber, rs.StructureSetLabel = generate_uid(), 9, "Lunge re"
+    rf, st, se = Dataset(), Dataset(), Dataset()
+    rf.FrameOfReferenceUID = frs
+    st.ReferencedSOPClassUID, st.ReferencedSOPInstanceUID = "1.2.840.10008.3.1.2.3.1", study
+    se.SeriesInstanceUID, se.ContourImageSequence = generate_uid(), []
+    st.RTReferencedSeriesSequence, rf.RTReferencedStudySequence = [se], [st]
+    rs.ReferencedFrameOfReferenceSequence = [rf]
+    roi, rc = Dataset(), Dataset()
+    roi.ROINumber, roi.ReferencedFrameOfReferenceUID, roi.ROIName = 1, frs, "PTV"
+    cs = []
+    for k in range(1, 7):
+        c = Dataset()
+        z = float(100 + k * 3)
+        c.ContourGeometricType, c.NumberOfContourPoints = "CLOSED_PLANAR", 4
+        c.ContourData = [4, 4, z, 10, 4, z, 10, 10, z, 4, 10, z]
+        cs.append(c)
+    rc.ReferencedROINumber, rc.ContourSequence = 1, cs
+    rs.StructureSetROISequence, rs.ROIContourSequence = [roi], [rc]
+    rs.save_as(rs.filename, enforce_file_format=True)
+    rp = _file(os.path.join(o, "PLAN", "RP.dcm"), "1.2.840.10008.5.1.4.1.1.481.5")
+    os.makedirs(os.path.dirname(rp.filename))
+    _patient(rp, study, frs, "RTPLAN")
+    rp.SeriesInstanceUID, rp.SeriesNumber, rp.RTPlanLabel = generate_uid(), 10, "Met UL"
+    rp.FrameOfReferenceUID = frs
+    it = Dataset()
+    it.ReferencedSOPClassUID, it.ReferencedSOPInstanceUID = RTStructureSetStorage, generate_uid()
+    rp.ReferencedStructureSetSequence = [it]
+    rp.save_as(rp.filename, enforce_file_format=True)
+
+    ts = dicom.setup({"folder": case})
+    t = {x.name: x for x in ts.tools}
+    ls = t["list_series"].call({}).text
+    phases = [x for x in ls.split("\n") if "folder=pat/4DCT" in x]
+    check("4D: phases sharing one SeriesInstanceUID become separate series (one image per position each)",
+          len(phases) == 2 and all("slices=6" in x and "split by series_description" in x for x in phases)
+          and "RPM 0%" in phases[0] and "RPM 50%" in phases[1], "\n".join(phases) or ls)
+    check("not DICOM: files that are not read are listed by folder and extension",
+          "not DICOM" in ls and "pat/IMAGES: 3 .his" in ls, ls[-200:])
+    ct_id = next(x.split(" | ")[0] for x in ls.split("\n") if "Thorax nativ" in x)
+    d_ct = _json.loads(t["get_series_details"].call({"series_id": ct_id}).text)
+    rp_id = next(x.split(" | ")[0] for x in ls.split("\n") if "| RTPLAN |" in x)
+    d_rp = _json.loads(t["get_series_details"].call({"series_id": rp_id}).text)
+    check("plans: broken image reference -> the image the contours lie on (geometry, named)",
+          d_ct.get("plan") == "Lunge re" and str(d_ct.get("plan_found_by", "")).startswith("same geometry"),
+          str(d_ct))
+    check("plans: RT plan joins the structure set with the same frame of reference (other label, other folder)",
+          d_rp.get("plan") == "Lunge re" and d_rp.get("plan_found_by") == "same frame of reference as the structure set",
+          str(d_rp))
+    dry = t["export_mha"].call({}).text
+    check("export dry run: says which image an RTSTRUCT goes on, and why (same geometry, UIDs differ)",
+          "RTSTRUCTs to convert: 1" in dry and f"on {ct_id} (same geometry" in dry, dry)
+    dry_bad = t["export_mha"].call({"reference_series_id": next(x.split(" | ")[0] for x in phases)}).text
+    check("export dry run: a given reference the contours do not fit is refused before running",
+          "RTSTRUCTs to convert: 0" in dry_bad and "do not lie on its slices" in dry_bad, dry_bad)
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="orin_tests_")
     print(f"orin-agent regression tests (synthetic data) in {tmp}")
@@ -778,7 +889,7 @@ def main():
                      ("layout", lambda: test_layout(tmp)), ("structures", test_structures),
                      ("German structure names", test_german_names),
                      ("anonymizer: empty attributes", test_empty_stays_empty),
-                     ("harness", test_harness_text), ("structure classes", test_structure_categories), ("UID dictionary", test_uids), ("operation log", lambda: test_journal(tmp)), ("allowed values, folders, FD/FP", lambda: test_choices(tmp)),
+                     ("harness", test_harness_text), ("structure classes", test_structure_categories), ("UID dictionary", test_uids), ("operation log", lambda: test_journal(tmp)), ("allowed values, folders, FD/FP", lambda: test_choices(tmp)), ("CBCT-like case", lambda: test_cbct_like(tmp)),
                      ("command-line tools", test_cli),
                      ("identifiers and names", lambda: test_identifiers_and_names(tmp)),
                      ("thinking mode", test_thinking_harness)]:

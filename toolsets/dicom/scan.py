@@ -151,6 +151,7 @@ def _slice_z(ds):
 def scan(root):
     files_seen = 0
     non_dicom = 0
+    non_dicom_by = defaultdict(lambda: defaultdict(int))     # folder -> extension -> count (files not read)
     dicomdirs = []
     unreadable = []
     instances = []
@@ -165,6 +166,7 @@ def scan(root):
             ds = read_header(path)
             if ds is None:
                 non_dicom += 1
+                non_dicom_by[os.path.relpath(dirpath, root)][os.path.splitext(fn)[1].lower() or "(no extension)"] += 1
                 continue
             msop = s(ds.get("file_meta", {}), "MediaStorageSOPClassUID") if hasattr(ds, "file_meta") else ""
             if msop == DICOMDIR_UID or fn.upper() == "DICOMDIR":
@@ -207,11 +209,41 @@ def scan(root):
                 "instance_number": s(ds, "InstanceNumber"),
                 "slice_z": _slice_z(ds),
                 "size": os.path.getsize(path),
+                # fields that tell apart several images at one slice position (4D phases, echoes ...)
+                "temporal_position": s(ds, "TemporalPositionIndex"),
+                "acquisition_number": s(ds, "AcquisitionNumber"),
+                "trigger_time": s(ds, "TriggerTime"),
+                "echo_number": s(ds, "EchoNumbers"),
             })
     return {
         "files_seen": files_seen, "non_dicom": non_dicom, "dicomdirs": dicomdirs,
+        "non_dicom_by_folder": {k: dict(v) for k, v in non_dicom_by.items()},
         "unreadable": unreadable, "instances": instances, "seconds": time.time() - t0,
     }
+
+
+PART_KEYS = ("temporal_position", "series_description", "acquisition_number", "trigger_time", "echo_number")
+
+
+def split_parts(insts):
+    """One SeriesInstanceUID with several images per slice position (e.g. all phases of a 4D CT in one series):
+    split it by the first header field that gives every part exactly one image per position.
+    Returns [(field, value, insts)]; [(None, None, insts)] when nothing needs or allows a split."""
+    zs = [i.get("slice_z") for i in insts]
+    if len(insts) < 2 or None in zs or len({round(z, 2) for z in zs}) == len(zs):
+        return [(None, None, insts)]
+    for key in PART_KEYS:
+        groups = defaultdict(list)
+        for i in insts:
+            groups[i.get(key, "")].append(i)
+        if len(groups) < 2 or "" in groups:
+            continue
+        if all(len({round(i["slice_z"], 2) for i in g}) == len(g) for g in groups.values()):
+            def order(v):
+                m = re.search(r"-?\d+(\.\d+)?", v)
+                return (float(m.group()) if m else float("inf"), v)
+            return [(key, v, groups[v]) for v in sorted(groups, key=order)]
+    return [(None, None, insts)]
 
 
 def build_tree(instances, show_phi):
@@ -242,7 +274,8 @@ def build_tree(instances, show_phi):
                 stnode.update(study_date=sfirst["study_date"], study_uid=st_uid)
             ser_items = sorted(st["series"].items(),
                                key=lambda kv: (int(kv[1][0]["series_number"]) if kv[1][0]["series_number"].lstrip("-").isdigit() else 9999))
-            for k, (se_uid, insts) in enumerate(ser_items, 1):
+            parts = []
+            for se_uid, insts in ser_items:
                 # the same image copied twice (another name / folder) counts once: duplicates would otherwise
                 # look like 4D data (two images per slice) and break exports
                 uniq, seen = [], set()
@@ -251,7 +284,13 @@ def build_tree(instances, show_phi):
                     if key not in seen:
                         seen.add(key)
                         uniq.append(i)
-                n_dup, insts = len(insts) - len(uniq), uniq
+                n_dup = len(insts) - len(uniq)
+                split = split_parts(uniq)
+                for j, (field, value, part) in enumerate(split, 1):
+                    note = (f"part {j} of {len(split)} of one SeriesInstanceUID, split by {field}={value}"
+                            if field else "")
+                    parts.append((se_uid, part, n_dup if j == 1 else 0, note))
+            for k, (se_uid, insts, n_dup, part_note) in enumerate(parts, 1):
                 f0 = insts[0]
                 desc, f1 = mask_name(f0["series_description"], tokens)
                 prot, f2 = mask_name(f0["protocol_name"], tokens)
@@ -269,7 +308,7 @@ def build_tree(instances, show_phi):
                     "manufacturer": f0["manufacturer"], "model": f0["model"],
                     "burned_in_annotation": f0["burned_in"],
                     "n_folders": len(folders), "example_folder": ex_folder if not show_phi else folders[0],
-                    "phi_in_text": f1 or f2 or f3,
+                    "phi_in_text": f1 or f2 or f3, "part": part_note,
                 }
                 ser["sop_name"], ser["category"] = classify(ser)
                 if show_phi:

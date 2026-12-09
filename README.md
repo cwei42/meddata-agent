@@ -1,6 +1,6 @@
 # MedData Agent
 
-![version](https://img.shields.io/badge/version-0.13.0-blue)
+![version](https://img.shields.io/badge/version-0.14.0-blue)
 ![platform](https://img.shields.io/badge/platform-Jetson%20Orin%20Nano-76b900)
 ![model](https://img.shields.io/badge/LLM-local%20only-lightgrey)
 
@@ -395,7 +395,7 @@ there is no network, and limits are 3 GB memory and 300 s.
 ### Automatic tests
 
 ```bash
-~/dicom-env/bin/python tests/run_tests.py     # on the Orin: 86 checks on synthetic data
+~/dicom-env/bin/python tests/run_tests.py     # on the Orin: 95 checks on synthetic data
 ```
 
 - **Anonymization:** identifiers planted in tags, private tags, nested sequences and free text must not appear

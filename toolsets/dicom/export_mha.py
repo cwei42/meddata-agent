@@ -140,7 +140,17 @@ def _images_like(rt_row, modality, own, rows, by_id):
     return [r["id"] for r in pool]
 
 
-def _ref_lookup(rt_path, rt_row, inst_by_series, rows):
+def _geometry(rt_path, ref, files, inst_by_path):
+    """(ok, how): do the contours of the RTSTRUCT lie on the slices of series `ref`?"""
+    from .case import contour_planes, geometry_match
+    try:
+        planes = contour_planes(pydicom.dcmread(rt_path, stop_before_pixels=True))
+    except Exception:
+        return False, ""
+    return geometry_match(planes, [inst_by_path.get(p, {}).get("slice_z") for p in files.get(ref, [])])
+
+
+def _ref_lookup(rt_path, rt_row, inst_by_series, rows, files=None, inst_by_path=None):
     """Find the image series an RTSTRUCT refers to. Returns (series_id, how) or (None, reason)."""
     ds = pydicom.dcmread(rt_path, stop_before_pixels=True)
     ref_uids, for_uids = set(), set()
@@ -161,6 +171,14 @@ def _ref_lookup(rt_path, rt_row, inst_by_series, rows):
     same_for.sort(key=lambda r: (r["modality"] != "CT", -r["n_files"]))
     if same_for:
         return same_for[0]["id"], "same FrameOfReferenceUID"
+    if files is not None and inst_by_path is not None:
+        geo = [(r["id"], how) for r in images if r["patient"] == rt_row["patient"]
+               for ok, how in [_geometry(rt_path, r["id"], files, inst_by_path)] if ok]
+        if len(geo) == 1:
+            return geo[0][0], f"same geometry ({geo[0][1]}; UIDs differ)"
+        if len(geo) > 1:
+            return None, ("referenced image series not in the folder; the contours fit several series (" +
+                          ", ".join(g for g, _ in geo) + ") - give a reference")
     return None, "referenced image series not found in folder - give a reference"
 
 
@@ -184,12 +202,78 @@ def plan_export(rows):
     return todo, skipped
 
 
-def describe(rows, out):
+def choose_reference(r, root, rows, files, inst_by_path, references=None, reference_modality=None):
+    """The image an RTSTRUCT is put on: (ref, how, own) or (None, reason, own). Same rules for run and dry run.
+    Order: a reference given for this RTSTRUCT > the requested modality (CT/MR) > the series the RTSTRUCT names
+    itself > a reference given for all ("*", only a fallback) > same frame of reference > same geometry."""
+    references = references or {}
+    by_id = {x["id"]: x for x in rows}
+    inst_by_series = {sid: inst_by_path[ps[0]] for sid, ps in files.items() if ps and ps[0] in inst_by_path}
+    rt_file = os.path.join(root, files[r["id"]][0])
+    own, own_how = _ref_lookup(rt_file, r, inst_by_series, rows, files, inst_by_path)
+    names_own = bool(own) and own_how.startswith("referenced series")
+    ref, how = references.get(r["id"]), "given by user"
+    if not ref and reference_modality in ("CT", "MR"):
+        if names_own and by_id[own]["modality"] == reference_modality:
+            ref, how = own, own_how + f" (is {reference_modality})"
+        else:
+            cand = _images_like(r, reference_modality, own, rows, by_id)
+            if not cand:
+                return None, (f"no {reference_modality} image in the same folder/study as the RTSTRUCT - choose a "
+                              f"reference series"), own
+            ref = cand[0]
+            how = (f"{reference_modality} requested: {ref} from the same folder as the RTSTRUCT "
+                   f"(it names {own or 'no series'})" + (f"; {len(cand)} candidates, first taken: "
+                                                          f"{', '.join(cand)}" if len(cand) > 1 else ""))
+    if not ref:
+        given = references.get("*")
+        if names_own:
+            ref, how = own, own_how
+            if given and given != own:
+                how += f"; given reference {given} not used - the RTSTRUCT names its own image series"
+        elif given:
+            ref, how = given, "given by user (the RTSTRUCT's own image series is not in the folder)"
+        elif own:
+            ref, how = own, own_how
+        else:
+            return None, own_how, own
+    # A series other than the one the RTSTRUCT names must share its frame of reference, or masks land in the
+    # wrong place - unless its contours lie on that series' slices (the UIDs were rewritten, the geometry is the
+    # same). Checked only where the UIDs are usable: some anonymizers give every slice its own.
+    if ref in by_id and ref != own:
+        rt_for = _rt_for_uids(rt_file)
+        ref_for = {inst_by_path[p].get("for_uid") for p in files[ref]} - {None, ""}
+        if rt_for and len(ref_for) == 1 and not ref_for & rt_for:
+            ok, geo = _geometry(rt_file, ref, files, inst_by_path)
+            if not ok:
+                return None, (f"reference {ref} has a different FrameOfReferenceUID than the RTSTRUCT and the "
+                              f"contours do not lie on its slices - masks would be misplaced"), own
+            how += f"; FrameOfReferenceUID differs, but {geo}"
+        if len(ref_for) > 1:
+            how += "; frame of reference not checkable (UIDs differ per slice)"
+    return ref, how, own
+
+
+def describe(rows, out, root=None, files=None, inst_by_path=None, references=None, reference_modality=None):
     todo, skipped = plan_export(rows)
     n_img = sum(1 for _, k in todo if k == "image")
-    n_rt = sum(1 for _, k in todo if k == "rtstruct")
-    lines = [f"MHA export plan -> {out}", f"image series to convert: {n_img}", f"RTSTRUCTs to convert: {n_rt}",
-             f"skipped: {len(skipped)}"]
+    rts = [r for r, k in todo if k == "rtstruct"]
+    rt_lines = []
+    if root and files is not None and inst_by_path is not None:
+        ok_rts = []
+        for r in rts:
+            try:
+                ref, how, _ = choose_reference(r, root, rows, files, inst_by_path, references, reference_modality)
+            except Exception as e:
+                ref, how = None, f"cannot read ({type(e).__name__})"
+            if ref:
+                ok_rts.append(r)
+                rt_lines.append(f"  {r['id']} -> on {ref} ({how})")
+            else:
+                skipped.append((r, how))
+        rts = ok_rts
+    lines = [f"MHA export plan -> {out}", f"image series to convert: {n_img}", f"RTSTRUCTs to convert: {len(rts)}",
+             *rt_lines, f"skipped: {len(skipped)}"]
     lines += [f"  - {r['id']} {r['modality']} {r['series_description'] or ''}: {why}" for r, why in skipped[:30]]
     if not available():
         lines.append("WARNING: plastimatch not installed yet")
@@ -263,48 +347,10 @@ def run(root, out, res, tree, rows, files, references=None, redact=lambda t: t, 
             if kind != "rtstruct":
                 continue
             rt_file = os.path.join(root, files[r["id"]][0])
-            # Order: a reference given for this RTSTRUCT > the requested modality (CT/MR) > the series the
-            # RTSTRUCT names itself > a reference given for all ("*", only a fallback) > same frame of reference.
-            own, own_how = _ref_lookup(rt_file, r, inst_by_series, rows)
-            names_own = bool(own) and own_how.startswith("referenced series")
-            ref, how = references.get(r["id"]), "given by user"
-            if not ref and reference_modality in ("CT", "MR"):
-                if names_own and by_id[own]["modality"] == reference_modality:
-                    ref, how = own, own_how + f" (is {reference_modality})"
-                else:
-                    cand = _images_like(r, reference_modality, own, rows, by_id)
-                    if not cand:
-                        skipped.append((r, f"no {reference_modality} image in the same folder/study as the "
-                                           f"RTSTRUCT - choose a reference series"))
-                        continue
-                    ref = cand[0]
-                    how = (f"{reference_modality} requested: {ref} from the same folder as the RTSTRUCT "
-                           f"(it names {own or 'no series'})" + (f"; {len(cand)} candidates, first taken: "
-                                                                  f"{', '.join(cand)}" if len(cand) > 1 else ""))
+            ref, how, _own = choose_reference(r, root, rows, files, inst_by_path, references, reference_modality)
             if not ref:
-                given = references.get("*")
-                if names_own:
-                    ref, how = own, own_how
-                    if given and given != own:
-                        how += f"; given reference {given} not used - the RTSTRUCT names its own image series"
-                elif given:
-                    ref, how = given, "given by user (the RTSTRUCT's own image series is not in the folder)"
-                elif own:
-                    ref, how = own, own_how
-                else:
-                    skipped.append((r, own_how))
-                    continue
-            # A series other than the one the RTSTRUCT names must share its frame of reference, or masks land in
-            # the wrong place. Checked only where the UIDs are usable: some anonymizers give every slice its own.
-            if ref in by_id and ref != own:
-                rt_for = _rt_for_uids(rt_file)
-                ref_for = {inst_by_path[p].get("for_uid") for p in files[ref]} - {None, ""}
-                if rt_for and len(ref_for) == 1 and not ref_for & rt_for:
-                    skipped.append((r, f"reference {ref} has a different FrameOfReferenceUID than the RTSTRUCT - "
-                                       f"masks would be misplaced"))
-                    continue
-                if len(ref_for) > 1:
-                    how += "; frame of reference not checkable (UIDs differ per slice)"
+                skipped.append((r, how))
+                continue
             # resolve reference to plastimatch arguments
             if ref in by_id:
                 ref_desc = f"series {ref}"
