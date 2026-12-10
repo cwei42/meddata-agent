@@ -1,6 +1,6 @@
 # MedData Agent
 
-![version](https://img.shields.io/badge/version-0.14.0-blue)
+![version](https://img.shields.io/badge/version-0.15.0-blue)
 ![platform](https://img.shields.io/badge/platform-Jetson%20Orin%20Nano-76b900)
 ![model](https://img.shields.io/badge/LLM-local%20only-lightgrey)
 
@@ -265,9 +265,9 @@ sequenceDiagram
 
 | Kind | Tools |
 |---|---|
-| Read the data | `list_series` (filters: modality, category, text, plan, folder, `where=` any header field), `get_series_details` (`tags=` any DICOM keyword; references in both directions), `list_structures`, `view_thumbnail`, `lookup_uid`, `check_identifiers`, `show_journal` |
+| Read the data | `list_series` (filters: modality, category, text, plan, folder, `where=` any header field), `get_series_details` (`tags=` any DICOM keyword; references in both directions), `list_structures`, `view_thumbnail`, `lookup_uid`, `check_identifiers` (also XVI text files and file names), `check_dataset` (truncated files, duplicates, consistency, broken / cut-off references), `list_xvi` (Elekta XVI CBCT and their reference CT), `show_journal` |
 | Measure structures | `measure_structures` (volume / extent, or HU / dose metrics with an image), `compare_structures` |
-| Write | `organize_dicom`, `anonymize_dicom`, `export_mha` (`scope=` plans, a folder or series ids), `structure_op` (union / intersection / minus / expand), `make_labelmap`, `transform_images` (crop / resample), `export_dvh` |
+| Write | `organize_dicom`, `anonymize_dicom`, `export_mha` (`scope=` plans, a folder or series ids), `structure_op` (union / intersection / minus / expand), `make_labelmap`, `transform_images` (crop / resample), `export_dvh`, `export_xvi` (XVI CBCT to MHA on the reference CT, with geometry checks and QC picture) |
 
 Identifying fields (names, IDs, dates ...) are never shown and cannot be used as a filter. Write tools write only to
 new places and run without asking. A call that replaces an earlier result (`overwrite=true`) moves it to the
@@ -395,7 +395,7 @@ there is no network, and limits are 3 GB memory and 300 s.
 ### Automatic tests
 
 ```bash
-~/dicom-env/bin/python tests/run_tests.py     # on the Orin: 95 checks on synthetic data
+~/dicom-env/bin/python tests/run_tests.py     # on the Orin: 110 checks on synthetic data
 ```
 
 - **Anonymization:** identifiers planted in tags, private tags, nested sequences and free text must not appear
@@ -443,7 +443,7 @@ that data.
 | Cause | Examples | Why it happens |
 |---|---|---|
 | **Clinical intent is not in the data** | The vagina called an organ at risk in a vaginal cylinder plan. The breast called an organ at risk in a breast boost plan, and the helper structure Tumor Bed Block taken for the target | The agent sorts structures by their TG-263 name. Whether a structure is a target or an organ at risk depends on the treatment, and the DICOM data does not say that directly |
-| **Open questions need judgement** | "Is anything wrong with this dataset": the four RT objects of one dataset belong to four different patients, and the agent did not notice. Normal things such as one-file structure sets were reported as problems | No tool checks a dataset for consistency. The model has to compare many tool results, and a 4B model mostly repeats what a tool states literally |
+| **Open questions need judgement** | "Is anything wrong with this dataset": the four RT objects of one dataset belong to four different patients, and the agent did not notice. Normal things such as one-file structure sets were reported as problems | Since 0.15 `check_dataset` checks patients, body parts and dates of the objects of one plan by rule; other contradictions still need the model to compare many tool results, and a 4B model mostly repeats what a tool states literally |
 | **Slips when copying long results** | One study reported instead of four. An original structure name replaced by its TG-263 name. One of six structure sets left out of a list | Tool results are long and the context holds 12k tokens. The numbers come from the tools, but the model sometimes drops or mixes up a line |
 | **Unhelpful offers** | With no PTV in the data, the agent offered to compare the tumor bed with itself | The model tries to give the user something to do next even when nothing makes sense |
 

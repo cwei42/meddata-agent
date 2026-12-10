@@ -4,6 +4,49 @@ All notable changes are listed here. The project follows [Semantic Versioning](h
 MAJOR for incompatible changes to data layout or tools, MINOR for new functions, PATCH for fixes.
 Each release is a git tag `vX.Y.Z`; the deployed version and commit are recorded in every result.
 
+## [0.15.0] - 2026-12-10
+
+Checklist from processing the whole CT-CBCT collection (anonymization and export pitfalls), applied as tools.
+
+### Added
+- **Elekta XVI CBCT** (`toolsets/dicom/xvi.py`, `xvi_export.py`): reads the .SCAN / .REFSCAN volumes (AVS field
+  files, raw or NKI compressed - modes 1-4, with checksum; small C decoder built with gcc on first use, Python
+  fallback), the .INI files (ReferenceUID, clinical match, approvals) and the structure names of a .DELINEATION.
+  - `list_xvi`: every CBCT with its file state (complete / truncated / compressed), the DICOM CT it belongs to
+    (from its ReferenceUID: CT UID, else the CT in the CT_SET folder of that name) and how, days after the CT
+    (only when the CT dates were not shifted by an anonymizer), the clinical match; the reference CT sets with
+    the structures XVI copied from the planning CT (not drawn on the CBCT).
+  - `export_xvi`: CBCT to MHA in the DICOM coordinates of its reference CT, alignment `scanner` (as scanned) or
+    `clinical` (after the clinical match); raw XVI grey values, never converted to HU. Every export checks the
+    geometry: REFSCAN grid vs the CT (frame and value scale), axis order vs the 47 other orders, position vs the
+    scan moved 2 cm; a set-up error as scanned is told apart from a wrong geometry. JSON with matrices and
+    checks, QC picture (CT/CBCT checkerboard, three planes).
+- **`check_dataset`**: truncated DICOM files (pixel data shorter than declared or than rows x columns needs),
+  unreadable headers, truncated XVI volumes; duplicates (same files in several top folders, folders like `X_old`
+  next to `X`); objects of one plan of different patients / body parts / more than 60 days apart; broken and
+  cut-off UID references; CBCT whose reference CT is missing or that lie before / long after it; several CT sets.
+- **Identifiers outside DICOM:** `check_identifiers` also counts identifying fields with real-looking values in
+  XVI .INI / .XML files (PatientID, names, birth date, acquisition dates, approvers, patient numbers in paths) and
+  file / folder names with 7-10 digit numbers or name parts - never the values.
+- **Anonymization report:** the reference chain (RTSTRUCT -> images, RTPLAN -> RTSTRUCT, ...) is checked in the
+  copy against the original; non-DICOM files are listed as NOT anonymized and not copied, with the identifiers
+  found in them.
+- Glossary: "how many fractions" is answered from "N fractions planned" in the plan line, not from a fraction
+  number in the label (the CBCT test answered "cannot be determined").
+
+### Changed
+- **Cut-off UIDs:** a UID that is the start of exactly one other UID (at least 20 characters) counts as the same
+  in references, frame-of-reference comparisons and the export's reference search (`uids.find_uid`). Such links
+  are flagged; after anonymization they break (the anonymizer maps the cut-off string to another UID), and the
+  report says so.
+- DICOM files with a DICOM marker whose header cannot be read are listed as unreadable (were counted as "not
+  DICOM").
+- Plan lines say "fractions not in the data" when no RT plan gives the number (the model had copied "3 fractions"
+  from the neighbouring plans).
+- A declined approval tells the model that it was the user's choice and no check failed (the model had invented
+  a reason).
+- System prompt names list_xvi / export_xvi / check_dataset; the glossary says how to answer "how many fractions".
+
 ## [0.14.0] - 2026-12-09
 
 First run on a CBCT case (anonymized, Elekta XVI export with 4D CT, raw projections and rewritten UIDs).

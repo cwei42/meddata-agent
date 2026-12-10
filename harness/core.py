@@ -318,8 +318,9 @@ class Agent:
             self._journal_note(name, args, "preview", "not run")
         elif t.needs_approval(args, self.policy.confirm_writes) and not self.confirm(
                 name, {**args, "code": t.preview(args)} if t.preview else args):
-            res = ToolResult("the user did NOT approve this action; nothing was changed. "
-                             "Tell the user and do not retry unless asked.")
+            res = ToolResult("the user did NOT approve this action (the user's own choice at the approval prompt - "
+                             "no check failed); nothing was changed. Tell the user exactly that, without guessing "
+                             "a reason, and do not retry unless asked.")
             self._trace(event="declined", name=name, args=args)
             self._journal_note(name, args, "write", "declined", approved=False)
             self.on_event({"type": "declined", "name": name})

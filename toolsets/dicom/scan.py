@@ -101,6 +101,15 @@ def mask_name(text, tokens):
     return "".join(parts), n > 0
 
 
+def _has_dicm(path):
+    try:
+        with open(path, "rb") as f:
+            pre = f.read(132)
+        return len(pre) == 132 and pre[128:132] == b"DICM"
+    except OSError:
+        return False
+
+
 def read_header(path):
     """Return a pydicom Dataset (headers only) or None if not DICOM."""
     try:
@@ -152,6 +161,7 @@ def scan(root):
     files_seen = 0
     non_dicom = 0
     non_dicom_by = defaultdict(lambda: defaultdict(int))     # folder -> extension -> count (files not read)
+    non_dicom_files = []                                     # their paths (relative), for the privacy checks
     dicomdirs = []
     unreadable = []
     instances = []
@@ -164,8 +174,12 @@ def scan(root):
             if files_seen % 500 == 0:
                 print(f"  ... {files_seen} files checked", file=sys.stderr)
             ds = read_header(path)
+            if ds is None and _has_dicm(path):
+                unreadable.append(os.path.relpath(path, root))    # DICOM marker, but the header cannot be read
+                continue
             if ds is None:
                 non_dicom += 1
+                non_dicom_files.append(os.path.relpath(path, root))
                 non_dicom_by[os.path.relpath(dirpath, root)][os.path.splitext(fn)[1].lower() or "(no extension)"] += 1
                 continue
             msop = s(ds.get("file_meta", {}), "MediaStorageSOPClassUID") if hasattr(ds, "file_meta") else ""
@@ -214,9 +228,13 @@ def scan(root):
                 "acquisition_number": s(ds, "AcquisitionNumber"),
                 "trigger_time": s(ds, "TriggerTime"),
                 "echo_number": s(ds, "EchoNumbers"),
+                # for the completeness check (truncated pixel data)
+                "bits": s(ds, "BitsAllocated"),
+                "samples": s(ds, "SamplesPerPixel"),
             })
     return {
         "files_seen": files_seen, "non_dicom": non_dicom, "dicomdirs": dicomdirs,
+        "non_dicom_files": non_dicom_files,
         "non_dicom_by_folder": {k: dict(v) for k, v in non_dicom_by.items()},
         "unreadable": unreadable, "instances": instances, "seconds": time.time() - t0,
     }

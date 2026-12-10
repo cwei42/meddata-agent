@@ -21,6 +21,8 @@ import re
 import pydicom
 import pydicom.datadict
 
+from . import uids as U
+
 ID_FIELDS = {"PatientName", "PatientID", "OtherPatientIDs", "OtherPatientNames", "PatientBirthDate", "PatientSex",
              "PatientAge", "PatientAddress", "PatientTelephoneNumbers", "PatientMotherBirthName", "AccessionNumber",
              "InstitutionName", "InstitutionAddress", "ReferringPhysicianName", "PerformingPhysicianName",
@@ -92,6 +94,7 @@ class Case:
         self.sop_to_id = {i["sop_uid"]: sid for sid, ps in files.items() for p in ps
                           for i in [inst_by_path.get(p)] if i and i.get("sop_uid")}
         self.refs = {}            # sid -> [(target sid, kind)]   UID references only
+        self.truncated_refs = {}  # sid -> number of references matched by a cut-off UID (see uids.find_uid)
         self._build_refs()
         self.plan_of, self.how = {}, {}    # sid -> [plan ids], sid -> how it was matched
         self.plans = {}                    # plan id -> {"label", "name", "order", "day", ...}
@@ -176,19 +179,26 @@ class Case:
         return self._geo[rt]
 
     # ------------------------------------------------------------------ references (UID only)
+    def _lookup(self, table, uid, sid):
+        """UID -> series id; a cut-off UID that fits exactly one entry also counts (noted per series)."""
+        hit, how = U.find_uid(uid, table)
+        if how == "truncated":
+            self.truncated_refs[sid] = self.truncated_refs.get(sid, 0) + 1
+        return hit or "missing"
+
     def _build_refs(self):
         for r in self.rows:
             sid, ds, out = r["id"], self.head(r["id"]), []
             for fr in ds.get("ReferencedFrameOfReferenceSequence", []):
                 for st in fr.get("RTReferencedStudySequence", []):
                     for se in st.get("RTReferencedSeriesSequence", []):
-                        out.append((self.uid_to_id.get(_s(se, "SeriesInstanceUID"), "missing"), "image"))
+                        out.append((self._lookup(self.uid_to_id, _s(se, "SeriesInstanceUID"), sid), "image"))
             for kw, kind in (("ReferencedStructureSetSequence", "structures"), ("ReferencedRTPlanSequence", "plan"),
                              ("ReferencedDoseSequence", "dose")):
                 for it in ds.get(kw, []):
-                    out.append((self.sop_to_id.get(_s(it, "ReferencedSOPInstanceUID"), "missing"), kind))
+                    out.append((self._lookup(self.sop_to_id, _s(it, "ReferencedSOPInstanceUID"), sid), kind))
             for it in ds.get("ReferencedSeriesSequence", []):          # SEG, SR, PR, KO ...
-                out.append((self.uid_to_id.get(_s(it, "SeriesInstanceUID"), "missing"), "series"))
+                out.append((self._lookup(self.uid_to_id, _s(it, "SeriesInstanceUID"), sid), "series"))
             out = [(t, k) for t, k in out if t != sid]
             self.refs[sid] = list(dict.fromkeys(out))
 
@@ -248,7 +258,7 @@ class Case:
                 self._assign(sid, st[:1], "UID reference")
                 continue
             fr = _s(self.head(sid), "FrameOfReferenceUID")
-            hit = self._tie(sid, [rt for rt in rts if fr and self.frame_of_reference(rt) == fr
+            hit = self._tie(sid, [rt for rt in rts if fr and U.uid_match(self.frame_of_reference(rt), fr)
                                   and self.by_id[rt]["patient"] == r["patient"]])
             if hit:
                 self._assign(sid, hit, "same frame of reference as the structure set")
@@ -276,7 +286,7 @@ class Case:
                 continue
             fr = self.frame_of_reference(sid)
             hit = self._tie(sid, [p for p in set(sum(self.plan_of.values(), []))
-                                  if fr and self.frame_of_reference(p) == fr])
+                                  if fr and U.uid_match(self.frame_of_reference(p), fr)])
             if hit:
                 self._assign(sid, hit, "same frame of reference")
                 continue
@@ -394,7 +404,7 @@ class Case:
         bits = [f"#{pl['order']}", day, f"label '{pl['label'] or '-'}'"]
         if pl.get("rtplan_label") and pl["rtplan_label"] != pl["label"]:
             bits.append(f"RT plan label '{pl['rtplan_label']}'")
-        if pl.get("fractions_planned"):
-            bits.append(f"{pl['fractions_planned']} fractions planned")
+        bits.append(f"{pl['fractions_planned']} fractions planned" if pl.get("fractions_planned") else
+                    "fractions not in the data")
         bits.append(f"folder {pl['folder']}")
         return f"{pl['name']}: " + ", ".join(bits)

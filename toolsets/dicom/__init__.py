@@ -23,6 +23,9 @@ from . import scan as S
 from . import uids as U
 from . import journal as J
 from . import case as CM
+from . import checks as K
+from . import xvi as X
+from . import xvi_export as XE
 
 SAFE_TAGS = [
     "Modality", "BodyPartExamined", "ImageType", "SliceThickness", "SpacingBetweenSlices", "PixelSpacing",
@@ -390,6 +393,12 @@ def setup(params):
                        "the files are not proven anonymous")
         else:
             verdict = "no patient identifiers found in the checked headers"
+        nd_lines, nd_hit = K.non_dicom_identifiers(root, res.get("non_dicom_files") or [], all_tokens)
+        if nd_lines:
+            lines += ["outside DICOM (not touched by DICOM anonymization):"] + ["  " + x for x in nd_lines]
+            if nd_hit:
+                verdict += ("; non-DICOM files (e.g. XVI .INI/.XML) still hold identifying values - "
+                            "the case is not anonymous as a whole")
         lines.append("verdict: " + verdict)
         return "\n".join(lines)
 
@@ -492,9 +501,185 @@ def setup(params):
         if err:
             return f"cannot anonymize: {err}"
         r = A.run(root, anon_dir, res, tree, rows, files)
+        nd = len(res.get("non_dicom_files") or [])
         return (f"done: {r['written']} files written to {r['out']}; verification problems: {len(r['problems'])}; "
-                f"failed: {len(r['failed'])}; series to review for burned-in text: {len(r['risky_series'])}. "
-                "Details in anonymization_report.txt.")
+                f"failed: {len(r['failed'])}; series to review for burned-in text: {len(r['risky_series'])}; "
+                f"reference links kept: {r['chain']['kept']} of {r['chain']['total']}"
+                + (f" ({len(r['chain']['lost'])} LOST)" if r["chain"]["lost"] else "")
+                + (f", {r['chain']['broken_before']} already broken in the original" if r["chain"]["broken_before"]
+                   else "")
+                + (f"; {nd} non-DICOM files NOT anonymized and not copied (e.g. XVI .INI - may hold identifiers)"
+                   if nd else "") + ". Details in anonymization_report.txt.")
+
+    # ---- Elekta XVI CBCT (not DICOM) and dataset checks
+    xv_state = {}
+    cts = [r for r in rows if r["modality"] == "CT" and r["category"] in ("image", "derived_image")]
+
+    def xvi_data():
+        """XVI scans, reference CT sets and the DICOM CT each CBCT belongs to (read once)."""
+        if "xv" not in xv_state:
+            xv = X.find(root)
+            table, seen = {}, {}
+            for r in cts:
+                i = C.inst_by_path.get(files[r["id"]][0], {})
+                for u in (i.get("series_uid"), i.get("for_uid"), i.get("study_uid")):
+                    if u:
+                        seen.setdefault(u, set()).add(r["id"])
+            table = {u: next(iter(v)) for u, v in seen.items() if len(v) == 1}    # unique UIDs only
+
+            def cts_in(fol):
+                return [r["id"] for r in cts if in_folder(folder_of(r["id"]), fol)]
+            xv_state["xv"] = xv
+            xv_state["match"] = [X.match_reference(s, xv["refs"], table, cts_in) for s in xv["scans"]]
+        return xv_state["xv"], xv_state["match"]
+
+    def ct_date(sid):
+        """Study date of a CT, or None when its dates were shifted by an anonymizer (not comparable)."""
+        ds = head(sid)
+        if str(ds.get("PatientIdentityRemoved", "")).upper() == "YES" or "DeidentificationMethod" in ds:
+            return None
+        return K._date(ds.get("StudyDate", ""))
+
+    def scan_ids(q, n):
+        q = str(q or "all").strip()
+        if q.lower() == "all":
+            return list(range(n)), []
+        idx, bad = [], []
+        for x in [y.strip().upper() for y in q.split(",") if y.strip()]:
+            m = re.fullmatch(r"X?0*(\d+)", x)
+            if m and 1 <= int(m.group(1)) <= n:
+                idx.append(int(m.group(1)) - 1)
+            else:
+                bad.append(x)
+        return idx, bad
+
+    @tool("list_xvi",
+          "CBCT scans of an Elekta XVI system (not DICOM: .SCAN volumes, .INI files): one line each with id "
+          "(X01 ...), folder, size, file state (complete / truncated / compressed), the DICOM CT it was matched "
+          "to (from the ReferenceUID in its INI) and how, days after that CT, and the clinical match (shift in "
+          "cm, rotation in degrees, approved or not). Also the reference CT sets (CT_SET) with the structures XVI "
+          "copied from the planning system, and problems found. XVI grey values are not HU.")
+    def list_xvi():
+        xv, match = xvi_data()
+        if not xv["scans"] and not xv["refs"]:
+            return "no XVI data in this case (no .SCAN or .REFSCAN files)"
+        lines = [f"{len(xv['scans'])} XVI CBCT scans (reconstructed volumes; .his projections are not read), "
+                 f"{len(xv['refs'])} reference CT sets"]
+        for k, s in enumerate(xv["scans"]):
+            ch, sid, how = s["check"], match[k][0], match[k][1]
+            dims = "x".join(map(str, ch["dims"] or [])) or "?"
+            state = "complete" if ch["ok"] else ch["problem"]
+            if ch["ok"] and ch.get("compressed"):
+                state += " (NKI compressed)"
+            d, c = s.get("date"), ct_date(sid) if sid else None
+            when = (f"day {(d - c).days:+d} after the CT" if d and c else
+                    "days to the CT unknown (CT dates shifted by anonymization)" if d and sid else "")
+            al = s["align"].split(",")
+            mt = ""
+            if len(al) >= 6:
+                mt = (f"clinical match T {','.join(x.strip() for x in al[:3])} cm R "
+                      f"{','.join(x.strip() for x in al[3:6])} deg ({'approved' if s['approved'] else 'not approved'}"
+                      f"{', ' + s['protocol'] if s['protocol'] else ''})")
+            ph = f"4D, {s['phases']} phases" if s["phases"] not in ("", "0", "1") else ""
+            lines.append(" | ".join(x for x in [f"X{k + 1:02d}", redact(s["folder"]), dims, state,
+                                                f"reference: {sid or '-'} ({how})", when, mt, ph] if x))
+        for r in xv["refs"].values():
+            ch = r["check"]
+            ct = [match[k][0] for k, s in enumerate(xv["scans"]) if match[k][2] is r and match[k][0]]
+            names = X.delineation_names(r["delineation"]) if r["delineation"] else []
+            lines.append(f"reference set {redact(r['folder'])}: REFSCAN {'x'.join(map(str, ch['dims'] or []))} "
+                         f"{'complete' if ch['ok'] else ch['problem']}, {r['dicom_files']} DICOM slices"
+                         f"{', DICOM CT ' + ct[0] if ct else ''}"
+                         + (f", {len(names)} structures copied from the planning CT (XVI .DELINEATION, not "
+                            f"drawn on the CBCT): {', '.join(names[:25])}" if names else ""))
+        probs = K.xvi_consistency(xv, match, {sid: ct_date(sid) for sid, *_ in match if sid})
+        if probs:
+            lines.append("problems:\n" + "\n".join("  ! " + p for p in probs))
+        lines.append("note: XVI grey values are not HU; the clinical match is a set-up correction near the target "
+                     "(may include couch limits), not a global registration. The geometry (CBCT vs CT) is checked "
+                     "only when export_xvi writes a scan - nothing here is a geometry check.")
+        return "\n".join(lines)
+
+    @tool("check_dataset",
+          "Check the whole case for problems before using it: truncated or unreadable files (DICOM and XVI), "
+          "duplicates (same files or same patient in several folders, folders like 'X_old'), objects of one plan "
+          "that do not fit together (other patient, other body part, far apart in time), broken or cut-off UID "
+          "references, CBCT whose reference CT is missing or from another course, files that are not DICOM.")
+    def check_dataset():
+        out = []
+        trunc = K.truncated_dicom(root, res["instances"])
+        if trunc:
+            out.append(f"truncated DICOM files (pixel data incomplete): {len(trunc)} - " +
+                       "; ".join(f"{redact(p)} ({pc:.0f}%)" for p, pc in trunc[:10]))
+        if res.get("unreadable"):
+            out.append(f"DICOM files whose header cannot be read: {len(res['unreadable'])} - " +
+                       "; ".join(redact(x) for x in res["unreadable"][:10]))
+        dup, tops = K.duplicates(res["instances"], rows)
+        twins = K.name_twins(tops | {K.top_folder(f) for f in (res.get("non_dicom_by_folder") or {})})
+        out += [f"duplicate: {x}" for x in dup]
+        out += [f"duplicate?: folder {a} looks like a second copy of {b}" for a, b in twins]
+        out += [f"consistency: {x}" for x in K.consistency(C, rows, by_id)]
+        broken = [(sid, k) for sid in by_id for k in C.broken_refs(sid)]
+        if broken:
+            out.append(f"broken references: {len(broken)} (" + ", ".join(f"{s} -> {k}" for s, k in broken[:12]) +
+                       ") - the referenced object is not in this data")
+        cut = {s: n for s, n in C.truncated_refs.items() if n}
+        if cut:
+            out.append("cut-off UIDs: references matched by the start of the UID only in " +
+                       ", ".join(f"{s} ({n})" for s, n in sorted(cut.items())))
+        xv, match = xvi_data()
+        if xv["scans"] or xv["refs"]:
+            out += [f"XVI: {x}" for x in K.xvi_consistency(xv, match, {sid: ct_date(sid) for sid, *_ in match if sid})]
+        nd = res.get("non_dicom_by_folder") or {}
+        n_nd = sum(sum(v.values()) for v in nd.values())
+        head_ = (f"checked {len(rows)} series, {len(res['instances'])} DICOM files"
+                 + (f", {len(xv['scans'])} XVI CBCT" if xv["scans"] else "")
+                 + (f"; {n_nd} files are not DICOM (see list_series / list_xvi)" if n_nd else ""))
+        return head_ + ("\n" + "\n".join("! " + x for x in out) if out else "\nno problems found")
+
+    xvi_dir = os.path.abspath(os.path.expanduser(params.get("xvi_output") or L.out(root, "xvi")))
+
+    @tool("export_xvi",
+          f"Export XVI CBCT volumes (.SCAN) to MHA in the coordinates of their DICOM reference CT, into {xvi_dir}: "
+          "raw XVI grey values (NOT HU), plus a JSON file (matrices, how the CT was found, checks) and a QC picture "
+          "(CT/CBCT checkerboard). alignment='scanner' (default) = as scanned on the couch; 'clinical' = after the "
+          "clinical match. Every export checks the geometry against the CT (REFSCAN grid, correlation inside the "
+          "CBCT field of view) and says if it fails. dry_run=true shows the plan; dry_run=false writes.",
+          {"type": "object", "properties": {
+              "scans": {"type": "string", "description": "XVI ids from list_xvi, e.g. 'X01,X03', or 'all' (default)"},
+              "alignment": {"type": "string", "enum": ["scanner", "clinical"]},
+              "dry_run": {"type": "boolean", "description": "true = only show plan"},
+              "overwrite": OVERWRITE}},
+          read_only=False, safe_when=lambda a: a.get("dry_run", True) is not False,
+          deletes=lambda a: a.get("dry_run", True) is False and bool(a.get("overwrite")))
+    def export_xvi(scans="all", alignment="scanner", dry_run=True, overwrite=False):
+        xv, match = xvi_data()
+        if not xv["scans"]:
+            return "no XVI CBCT (.SCAN) in this case"
+        idx, bad = scan_ids(scans, len(xv["scans"]))
+        if bad or not idx:
+            return f"unknown XVI id(s) {', '.join(bad) or scans} - ids are X01..X{len(xv['scans']):02d} (list_xvi)"
+        al = "clinical" if str(alignment).lower().startswith("clin") else "scanner"
+        plan = []
+        for k in idx:
+            s, (sid, how, _r) = xv["scans"][k], match[k]
+            if not s["check"]["ok"]:
+                plan.append(f"X{k + 1:02d}: skipped - {s['check']['problem']}")
+            elif s["unmatched"] is None:
+                plan.append(f"X{k + 1:02d}: skipped - no geometry in its INI (OnlineToRefTransform missing)")
+            else:
+                plan.append(f"X{k + 1:02d} -> X{k + 1:02d}_cbct.mha on {sid or 'no DICOM CT (XVI frame, unchecked)'} "
+                            f"({how}), alignment {al}")
+        if dry_run is not False:
+            err = O.check_output(root, xvi_dir)
+            return ("\n".join(plan) + "\nvalues stay raw XVI grey values (not HU)" +
+                    (f"\nWARNING: {err}" if err else "\n(dry run - nothing written)"))
+        err = prepare_out(xvi_dir, overwrite)
+        if err:
+            return f"cannot export: {err}"
+        r = XE.run(root, xvi_dir, xv, match, idx, al, files, C.inst_by_path)
+        return (f"done: {r['written']} CBCT written to {xvi_dir}, {r['skipped']} skipped.\n" +
+                "\n".join(r["lines"]) + "\nDetails in xvi_report.txt; QC pictures X??_qc.png.")
 
     # ---- write tool: MHA export with plastimatch
     mha_dir = os.path.abspath(os.path.expanduser(params.get("mha_output") or L.out(root, "mha")))
@@ -765,8 +950,8 @@ def setup(params):
 
     n_st = sum(len(p["studies"]) for p in tree)
     return Toolset(name="dicom", tools=[list_series, get_series_details, lookup_uid, show_journal, view_thumbnail, list_structures,
-                                        check_identifiers, organize_dicom,
+                                        check_identifiers, check_dataset, list_xvi, organize_dicom,
                                         anonymize_dicom, export_mha, measure_structures, compare_structures,
-                                        structure_op, make_labelmap, transform_images, export_dvh],
+                                        structure_op, make_labelmap, transform_images, export_dvh, export_xvi],
                    redact=redact, instructions=glossary,
                    describe=f"{len(tree)} patients, {n_st} studies, {len(rows)} series in {root}")

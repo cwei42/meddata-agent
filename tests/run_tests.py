@@ -882,6 +882,187 @@ def test_cbct_like(tmp):
           "RTSTRUCTs to convert: 0" in dry_bad and "do not lie on its slices" in dry_bad, dry_bad)
 
 
+def _box_ct(out, series, study, for_uid):
+    """48x48x20 CT, 2 mm pixels, 2.5 mm slices from z=0: air, a body box (0 HU) and an off-centre insert (500 HU)."""
+    os.makedirs(out, exist_ok=True)
+    xs = -47 + 2.0 * np.arange(48)
+    X_, Y_ = np.meshgrid(xs, xs)
+    for k in range(20):
+        z = 2.5 * k
+        ds = _file(os.path.join(out, f"CT{k}.dcm"), CTImageStorage)
+        _patient(ds, study, for_uid, "CT")
+        ds.SeriesInstanceUID, ds.SeriesNumber, ds.InstanceNumber, ds.SeriesDescription = series, 3, k + 1, "Thorax"
+        ds.ImagePositionPatient, ds.ImageOrientationPatient = [-47.0, -47.0, z], [1, 0, 0, 0, 1, 0]
+        ds.PixelSpacing, ds.SliceThickness, ds.Rows, ds.Columns = [2, 2], 2.5, 48, 48
+        ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
+        ds.BitsAllocated, ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 16, 16, 15, 1
+        ds.RescaleIntercept, ds.RescaleSlope = 0, 1
+        ds.PixelData = _box_hu(X_, Y_, np.full_like(X_, z)).astype(np.int16).tobytes()
+        ds.save_as(ds.filename, enforce_file_format=True)
+    return xs
+
+
+def _box_hu(x, y, z):
+    v = np.full(np.shape(x), -1000.0)
+    v[(x > -36) & (x < 24) & (y > -30) & (y < 18) & (z > 4) & (z < 44)] = 0
+    v[(x > 4) & (x < 18) & (y > -16) & (y < -2) & (z > 14) & (z < 30)] = 500
+    v[(x > -30) & (x < -16) & (y > 8) & (y < 24) & (z > 28) & (z < 40)] = 300
+    v[(x > -10) & (x < 0) & (y > 6) & (y < 16) & (z > 6) & (z < 18)] = -600
+    return v
+
+
+def test_xvi_and_checks(tmp):
+    """XVI CBCT (NKI compression, cut-off ReferenceUID, truncated volume, identifiers in INI), dataset checks,
+    reference chain after anonymization."""
+    import json as _json
+    from toolsets import dicom
+    from toolsets.dicom import xvi as XV
+    rng = np.random.default_rng(1)
+    v = np.cumsum(rng.integers(-3, 4, 5000)).astype(np.int16)
+    v[100:400] = 7
+    v[1000] = 30000
+    v[1001] = -30000
+    for mode in (1, 2):
+        buf = XV.nki_compress(v, mode)
+        okp = np.array_equal(XV._nki_python(buf, len(v)), v)
+        okc = XV._clib() is None or np.array_equal(XV.nki_decompress(buf, len(v)), v)
+        check(f"NKI mode {mode}: decoded = original (Python{' and C' if XV._clib() else ''})", okp and okc)
+    buf = XV.nki_compress(v, 2)
+    errs = []
+    for bad in (buf[:len(buf) // 2], buf[:30] + bytes([buf[30] ^ 0x01]) + buf[31:]):
+        try:
+            XV.nki_decompress(bad, len(v))
+            errs.append("no error")
+        except XV.XviError as e:
+            errs.append(str(e))
+    check("NKI: truncated or damaged data raise an error (never a silent wrong image)",
+          all(e != "no error" for e in errs), str(errs))
+    U = __import__("toolsets.dicom.uids", fromlist=["x"])
+    check("UIDs: a cut-off UID matches the full one, a short or different one does not",
+          U.uid_match("1.2.3.4.5.6.7.8.9.10.11.12", "1.2.3.4.5.6.7.8.9.10.11.12.13.14") == "truncated"
+          and U.uid_match("1.2.3", "1.2.3.4.5") == "" and U.uid_match("1.2.3.4.5.6.7.8.9.10.11.99",
+                                                                        "1.2.3.4.5.6.7.8.9.10.11.12.13") == "")
+
+    case = os.path.join(tmp, "case_xvi")
+    o = os.path.join(case, "original", "pat")
+    study, ser, foru = generate_uid(), generate_uid(), generate_uid()
+    xs = _box_ct(os.path.join(o, "CT_SET", ser), ser, study, foru)
+    # REFSCAN: the CT as XVI keeps it (grid lines in cm, values HU + 1000)
+    zs = 2.5 * np.arange(20)
+    Z_, Y_, X_ = np.meshgrid(zs, xs, xs, indexing="ij")
+    XV.write_volume(os.path.join(o, "CT_SET", ser, "ref.REFSCAN"), (_box_hu(X_, Y_, Z_) + 1000).astype(np.int16),
+                    [xs / 10, xs / 10, zs / 10], field="rectilinear")
+    # RTSTRUCT on the CT with a CUT-OFF series UID, RTPLAN -> RTSTRUCT with the full SOP UID
+    rs = _file(os.path.join(o, "RT", "RS.dcm"), RTStructureSetStorage)
+    os.makedirs(os.path.dirname(rs.filename))
+    _patient(rs, study, foru, "RTSTRUCT")
+    rs.SeriesInstanceUID, rs.SeriesNumber, rs.StructureSetLabel = generate_uid(), 9, "Lunge"
+    rf, st, se = Dataset(), Dataset(), Dataset()
+    rf.FrameOfReferenceUID = foru
+    st.ReferencedSOPClassUID, st.ReferencedSOPInstanceUID = "1.2.840.10008.3.1.2.3.1", study
+    se.SeriesInstanceUID, se.ContourImageSequence = ser[:max(24, len(ser) - 6)], []
+    st.RTReferencedSeriesSequence, rf.RTReferencedStudySequence = [se], [st]
+    rs.ReferencedFrameOfReferenceSequence = [rf]
+    roi, rc, c = Dataset(), Dataset(), Dataset()
+    roi.ROINumber, roi.ReferencedFrameOfReferenceUID, roi.ROIName = 1, foru, "PTV"
+    c.ContourGeometricType, c.NumberOfContourPoints, c.ContourData = "CLOSED_PLANAR", 4, \
+        [5, -15, 20.0, 17, -15, 20.0, 17, -3, 20.0, 5, -3, 20.0]
+    rc.ReferencedROINumber, rc.ContourSequence = 1, [c]
+    rs.StructureSetROISequence, rs.ROIContourSequence = [roi], [rc]
+    rs.save_as(rs.filename, enforce_file_format=True)
+    rp = _file(os.path.join(o, "RT", "RP.dcm"), "1.2.840.10008.5.1.4.1.1.481.5")
+    _patient(rp, study, foru, "RTPLAN")
+    rp.SeriesInstanceUID, rp.SeriesNumber, rp.RTPlanLabel, rp.FrameOfReferenceUID = generate_uid(), 10, "Lunge", foru
+    it = Dataset()
+    it.ReferencedSOPClassUID, it.ReferencedSOPInstanceUID = RTStructureSetStorage, rs.SOPInstanceUID
+    rp.ReferencedStructureSetSequence = [it]
+    rp.save_as(rp.filename, enforce_file_format=True)
+    # a truncated CT slice in its own series
+    bad = os.path.join(o, "BROKEN")
+    _ct(bad, 2, 0, generate_uid(), study, foru, "broken")
+    with open(os.path.join(bad, "CT1.dcm"), "r+b") as f:
+        f.truncate(os.path.getsize(f.name) - 300)
+    # XVI CBCT: online frame -> DICOM (cm, row vectors): x_d = z_o + tx, y_d = y_o + ty, z_d = -x_o + tz
+    tuid, suid = "1.3.46.423632.1358" + "2" * 12 + ".11", "1.3.46.423632.1358" + "2" * 12 + ".11.5.2018"
+    rec = os.path.join(o, "IMAGES", f"img_{tuid}", "Reconstruction")
+    os.makedirs(rec)
+    M = "0 0 -1 0  0 1 0 0  1 0 0 0  0.0 0.0 2.4 1"
+    Mc = "0 0 -1 0  0 1 0 0  1 0 0 0  0.3 0.0 2.4 1"
+    n1, n2, n3, sp = 24, 40, 40, 0.2
+    c1, c2, c3 = (np.arange(n) * sp - (n - 1) * sp / 2 for n in (n1, n2, n3))
+    K3, J3, I3 = np.meshgrid(c3, c2, c1, indexing="ij")                 # arr[k, j, i]: i = online x (dim1)
+    cb = (_box_hu(K3 * 10, J3 * 10, (-I3 + 2.4) * 10) + 1000).astype(np.int16)
+    ext = [(c1[0], c1[-1]), (c2[0], c2[-1]), (c3[0], c3[-1])]
+    XV.write_volume(os.path.join(rec, suid + ".SCAN"), cb, ext, compress=True,
+                    extra=["#$$ScanToSiddon= 0 -1 0 0 0 0 -1 0 1 0 0 0 0 0 0 1"])
+    open(os.path.join(rec, suid + ".INI"), "w").write(
+        f"[IDENTIFICATION]\nPatientID=1234567\nTreatmentUID={tuid}\nReferenceUID={ser[:max(24, len(ser) - 4)]}\n"
+        f"ScanUID={suid}\n[XVI]\nReferenceCacheDirectory=D:\\XVIClinical\\patient_1234567\\CT_SET\\{ser}\\\n")
+    open(os.path.join(rec, suid + ".INI.XVI"), "w").write(
+        f"[ALIGNMENT]\nOnlineToRefTransformUnMatched={M}\nOnlineToRefTransformCorrection={Mc}\n"
+        "Align.correction=0.3, 0.0, 0.0, 0.0, 0.0, 0.0\nCorrectionApprovalStatus=1\nCorrectionApprovalBy=abc\n")
+    open(os.path.join(rec, tuid + ".INI"), "w").write(
+        "[IDENTIFICATION]\nFirstName=Erika\nLastName=Musterfrau\nDOB=01.02.1950\n"
+        "[RECONSTRUCTION]\nAcquisitionDate=03.04.2016\nTubeKV=120\n")
+    # a second CBCT, truncated
+    rec2 = os.path.join(o, "IMAGES", "img_1.3.46.423632.99999999999999999.1", "Reconstruction")
+    os.makedirs(rec2)
+    XV.write_volume(os.path.join(rec2, "s2.SCAN"), cb.astype(np.int32), ext)
+    with open(os.path.join(rec2, "s2.SCAN"), "r+b") as f:
+        f.truncate(os.path.getsize(f.name) // 2)
+    open(os.path.join(rec2, "s2.INI.XVI"), "w").write(f"[ALIGNMENT]\nOnlineToRefTransformUnMatched={M}\n")
+    # a second copy of the patient folder
+    shutil.copytree(os.path.join(o, "RT"), os.path.join(case, "original", "pat_old", "RT"))
+
+    ts = dicom.setup({"folder": case})
+    t = {x.name: x for x in ts.tools}
+    lx = t["list_xvi"].call({}).text
+    x1 = next((l for l in lx.split("\n") if l.startswith("X01")), "")
+    x2 = next((l for l in lx.split("\n") if l.startswith("X02")), "")
+    check("XVI: CBCT listed, NKI compressed volume complete, reference CT found from a cut-off ReferenceUID",
+          "complete (NKI compressed)" in x1 and "reference: P001-S" in x1 and "cut off" in x1, lx)
+    check("XVI: truncated volume reported", "truncated" in x2, lx)
+    check("XVI: clinical match and its approval shown; values called not HU",
+          "clinical match T 0.3" in x1 and "approved" in x1 and "not HU" in lx, x1)
+    ci = t["check_identifiers"].call({}).text
+    check("identifiers outside DICOM: INI PatientID / names / birth date / dates / path number counted, no values",
+          all(k in ci for k in ("PatientID", "FirstName", "DOB", "AcquisitionDate", "patient number in path"))
+          and "1234567" not in ci and "Musterfrau" not in ci and "not anonymous as a whole" in ci, ci)
+    cd = t["check_dataset"].call({}).text
+    check("check_dataset: truncated DICOM, truncated XVI, duplicate folder, cut-off UID reference",
+          "truncated DICOM files" in cd and "XVI: CBCT X02" in cd and "truncated: " in cd
+          and "pat_old" in cd and "cut-off UIDs" in cd, cd)
+    dry = t["export_xvi"].call({"scans": "X01,X02"}).text
+    check("export_xvi dry run: X01 on the CT, X02 skipped (truncated)",
+          "X01 -> X01_cbct.mha on P001-S" in dry and "X02: skipped - truncated" in dry, dry)
+    try:
+        import SimpleITK as sitk
+        have_sitk = True
+    except ImportError:
+        have_sitk = False
+    if have_sitk:
+        res_ = t["export_xvi"].call({"scans": "X01", "dry_run": False}).text
+        out = os.path.join(case, "xvi")
+        info = _json.load(open(os.path.join(out, "X01.json"))) if os.path.isfile(os.path.join(out, "X01.json")) else {}
+        q, rc_ = info.get("qc") or {}, info.get("refscan_check") or {}
+        q = {**q, "ok": q.get("ok") and (q.get("axis_order") or {}).get("ok") and (q.get("scanner") or {}).get("ok")}
+        check("export_xvi: geometry check passes (CBCT correlates with the CT, clearly better than 2 cm shifted)",
+              q.get("ok") is True and "geometry OK" in res_, f"{res_} {q}")
+        check("export_xvi: REFSCAN lines up with the CT; value scale measured (HU + 1000)",
+              rc_.get("ok") is True and "1.000 * HU + 1000" in rc_.get("value_fit", ""), str(rc_))
+        img = sitk.ReadImage(os.path.join(out, "X01_cbct.mha"))
+        idx = img.TransformPhysicalPointToIndex((11.0, -9.0, 22.0))       # centre of the 500 HU insert
+        check("export_xvi: the insert lies where it is in the CT (raw value 1500 at its DICOM position)",
+              int(img[idx]) == 1500 and os.path.isfile(os.path.join(out, "X01_qc.png")), str(int(img[idx])))
+    an = t["anonymize_dicom"].call({"dry_run": False}).text
+    check("anonymization: reference chain checked (cut-off UID link lost and explained, full link kept); "
+          "non-DICOM files named as not anonymized",
+          "reference links kept: " in an and "LOST" in an and "NOT anonymized" in an, an)
+    rep = open(os.path.join(case, "anonymized", "anonymization_report.txt"), encoding="utf-8").read()
+    check("anonymization report: lost link explained, identifiers in INI files listed",
+          "cut-off UID" in rep and "PatientID" in rep and "NOT DICOM" in rep, rep[-1200:])
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="orin_tests_")
     print(f"orin-agent regression tests (synthetic data) in {tmp}")
@@ -889,7 +1070,7 @@ def main():
                      ("layout", lambda: test_layout(tmp)), ("structures", test_structures),
                      ("German structure names", test_german_names),
                      ("anonymizer: empty attributes", test_empty_stays_empty),
-                     ("harness", test_harness_text), ("structure classes", test_structure_categories), ("UID dictionary", test_uids), ("operation log", lambda: test_journal(tmp)), ("allowed values, folders, FD/FP", lambda: test_choices(tmp)), ("CBCT-like case", lambda: test_cbct_like(tmp)),
+                     ("harness", test_harness_text), ("structure classes", test_structure_categories), ("UID dictionary", test_uids), ("operation log", lambda: test_journal(tmp)), ("allowed values, folders, FD/FP", lambda: test_choices(tmp)), ("CBCT-like case", lambda: test_cbct_like(tmp)), ("XVI and dataset checks", lambda: test_xvi_and_checks(tmp)),
                      ("command-line tools", test_cli),
                      ("identifiers and names", lambda: test_identifiers_and_names(tmp)),
                      ("thinking mode", test_thinking_harness)]:

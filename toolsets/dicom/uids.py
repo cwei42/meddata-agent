@@ -161,3 +161,40 @@ def lookup(query, limit=25):
     if not hits:
         res["note"] = "no UID name contains all these words; try fewer or English words (e.g. 'structure set')"
     return res
+
+
+# ---- matching instance UIDs that may have been cut off -------------------------------------------------------
+# Some exports and private files (e.g. XVI .INI) store UIDs cut to a fixed length, with a trailing dot or padding.
+# A shorter UID that is the start of exactly one longer one (at least MIN_PREFIX characters) counts as the same.
+MIN_PREFIX = 20
+
+
+def clean_uid(u):
+    return str(u or "").strip().strip("\x00").rstrip(".").strip()
+
+
+def uid_match(a, b, min_len=MIN_PREFIX):
+    """'exact', 'truncated' (one is the start of the other) or ''."""
+    a, b = clean_uid(a), clean_uid(b)
+    if not a or not b:
+        return ""
+    if a == b:
+        return "exact"
+    s, l = (a, b) if len(a) < len(b) else (b, a)
+    return "truncated" if len(s) >= min_len and l.startswith(s) else ""
+
+
+def find_uid(uid, table, min_len=MIN_PREFIX):
+    """table: {uid: value}. Returns (value, 'exact'|'truncated') or (None, ''). A cut-off UID only matches when
+    exactly one entry fits, so two candidates are never mixed up."""
+    u = clean_uid(uid)
+    if not u:
+        return None, ""
+    if u in table:
+        return table[u], "exact"
+    keys = [k for k in table if uid_match(u, k, min_len) == "truncated"]
+    vals = []
+    for k in keys:                                   # several UIDs of one series (series, FoR) count once
+        if not any(table[k] is v or table[k] == v for v in vals):
+            vals.append(table[k])
+    return (vals[0], "truncated") if len(vals) == 1 else (None, "")

@@ -19,6 +19,7 @@ Every output file is re-read and checked afterwards (verify()).
 import csv
 import datetime as dt
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -219,6 +220,7 @@ def run(root, out, res, tree, rows, files, seed=None, keep_private=False, write_
             if os.path.exists(dst):
                 os.remove(dst)
     n_checked, problems = verify(out, forbidden)
+    chain = check_chain(root, out, res, rows, files, plan)
     if write_mapping:
         with open(os.path.join(out, "MAPPING_contains_original_ids.csv"), "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
@@ -241,10 +243,72 @@ def run(root, out, res, tree, rows, files, seed=None, keep_private=False, write_
         "",
         "PIXEL DATA NOT CHANGED. Review these series for burned-in text (names on images):",
         *([f"  - {s}" for s in sorted(risky_series)] or ["  (none)"]),
+        "",
+        f"REFERENCE CHAIN (RTSTRUCT -> images, RTPLAN -> RTSTRUCT, RTDOSE -> RTPLAN ...): {chain['kept']} of "
+        f"{chain['total']} links work in the copy as in the original"
+        + (f"; {chain['broken_before']} references were already broken in the original (target not in the data)"
+           if chain["broken_before"] else ""),
+        *[f"  ! {x}" for x in chain["lost"][:100]],
+        "",
+        f"NOT DICOM - NOT anonymized and NOT copied: {len(res.get('non_dicom_files') or [])} files",
+        *[f"  {x}" for x in non_dicom_note(root, res)],
     ]
     report.insert(0, f"tool: orin-agent {L.version()}, dicognito {_DICOGNITO_VERSION}")
     with open(os.path.join(out, "anonymization_report.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(report) + "\n")
-    return {"written": len(plan["items"]) - len(failed), "failed": failed, "problems": problems,
+    return {"written": len(plan["items"]) - len(failed), "failed": failed, "problems": problems, "chain": chain,
             "risky_series": sorted(risky_series), "masked": masked_total, "out": out,
             "series": len(plan["series"])}
+
+
+def check_chain(root, out, res, rows, files, plan):
+    """Do the UID references between objects still work in the copy? Compares every link of the original
+    (object -> object it references) with the copy, series matched through the copy plan.
+    -> {"total", "kept", "lost": [text]}"""
+    from . import case as CM
+    dst_of = {src: posixpath.dirname(dst.replace(os.sep, "/")) for src, dst, _ in plan["items"]}
+    src_case = CM.Case(root, res, rows, files)
+    res2 = S.scan(out)
+    _t, rows2, files2 = S.build_tree(res2["instances"], show_phi=False)
+    out_case = CM.Case(out, res2, rows2, files2)
+
+    def folder_of(fs, sid, conv=None):
+        ds = ({conv[p] for p in fs[sid] if p in conv} if conv is not None else
+              {posixpath.dirname(p.replace(os.sep, "/")) for p in fs[sid]})
+        return sorted(ds)[0] if ds else None
+    src_links = set()
+    for sid, refs in src_case.refs.items():
+        for tgt, kind in refs:
+            if tgt in files:
+                a, b = folder_of(files, sid, dst_of), folder_of(files, tgt, dst_of)
+                if a and b:
+                    src_links.add((a, b, kind))
+    out_links = set()
+    for sid, refs in out_case.refs.items():
+        for tgt, kind in refs:
+            if tgt in files2:
+                out_links.add((folder_of(files2, sid), folder_of(files2, tgt), kind))
+    cut_src = {folder_of(files, s_, dst_of) for s_, n in src_case.truncated_refs.items() if n and s_ in files}
+    lost = [f"{a} -> {b} ({k}) no longer resolves" +
+            (" - the original reference was a cut-off UID, which the anonymizer maps to a different UID; "
+             "repair the reference in the original first" if a in cut_src else "")
+            for a, b, k in sorted(src_links - out_links)]
+    broken = sum(len(src_case.broken_refs(s_)) for s_ in src_case.refs)
+    return {"total": len(src_links), "kept": len(src_links & out_links), "lost": lost, "broken_before": broken}
+
+
+def non_dicom_note(root, res):
+    """What the DICOM anonymization leaves behind: non-DICOM files by type, and identifiers found in them."""
+    from . import checks as K
+    nd = res.get("non_dicom_files") or []
+    if not nd:
+        return ["(none)"]
+    by_ext = {}
+    for p in nd:
+        e = os.path.splitext(p)[1].upper() or "(no extension)"
+        by_ext[e] = by_ext.get(e, 0) + 1
+    lines = [", ".join(f"{n} {e}" for e, n in sorted(by_ext.items(), key=lambda kv: -kv[1]))]
+    found, _ = K.non_dicom_identifiers(root, nd)
+    lines += [f"! {x}" for x in found] or ["no identifying values found in their text"]
+    lines.append("they stay only in the original folder; anonymize them separately before sharing")
+    return lines

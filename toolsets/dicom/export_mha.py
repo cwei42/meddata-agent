@@ -24,6 +24,8 @@ import tempfile
 
 import pydicom
 
+from . import uids as U
+
 from . import organize as O
 from . import scan as S
 from . import structnames as N
@@ -166,7 +168,10 @@ def _ref_lookup(rt_path, rt_row, inst_by_series, rows, files=None, inst_by_path=
     for r in images:
         if inst_by_series[r["id"]]["series_uid"] in ref_uids:
             return r["id"], "referenced series (RTReferencedSeriesSequence)"
-    same_for = [r for r in images if inst_by_series[r["id"]]["for_uid"] in for_uids
+    cut = [r for r in images if any(U.uid_match(inst_by_series[r["id"]]["series_uid"], u) for u in ref_uids)]
+    if len(cut) == 1:
+        return cut[0]["id"], "referenced series (UID cut off in the file, start matches)"
+    same_for = [r for r in images if any(U.uid_match(inst_by_series[r["id"]]["for_uid"], u) for u in for_uids)
                 and r["patient"] == rt_row["patient"]]
     same_for.sort(key=lambda r: (r["modality"] != "CT", -r["n_files"]))
     if same_for:
@@ -243,7 +248,7 @@ def choose_reference(r, root, rows, files, inst_by_path, references=None, refere
     if ref in by_id and ref != own:
         rt_for = _rt_for_uids(rt_file)
         ref_for = {inst_by_path[p].get("for_uid") for p in files[ref]} - {None, ""}
-        if rt_for and len(ref_for) == 1 and not ref_for & rt_for:
+        if rt_for and len(ref_for) == 1 and not any(U.uid_match(a, b) for a in ref_for for b in rt_for):
             ok, geo = _geometry(rt_file, ref, files, inst_by_path)
             if not ok:
                 return None, (f"reference {ref} has a different FrameOfReferenceUID than the RTSTRUCT and the "

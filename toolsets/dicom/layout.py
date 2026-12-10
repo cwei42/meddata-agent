@@ -6,6 +6,7 @@
     /data/medical/<case>/anonymized/   anonymized DICOM
     /data/medical/<case>/mha/          MHA images + structure masks
     /data/medical/<case>/structures/   merged / expanded structures, RTSTRUCTs, label maps, DVHs
+    /data/medical/<case>/xvi/          XVI CBCT volumes as MHA (raw grey values) + checks
     /data/medical/<case>/work/         results of the agent's own code
 
 Every tool may be given the case folder or its original/ folder. Any other folder (e.g. test data in the home
@@ -14,9 +15,9 @@ folder) keeps the older convention <folder>_<step> next to it.
 import os
 
 ORIGINAL = "original"
-STEPS = ("report", "organized", "anonymized", "mha", "structures", "work")
+STEPS = ("report", "organized", "anonymized", "mha", "structures", "xvi", "work")
 LEGACY = {"report": "_dicom_report", "organized": "_organized", "anonymized": "_anonymized", "mha": "_mha",
-          "structures": "_derived", "work": "_work"}
+          "structures": "_derived", "xvi": "_xvi", "work": "_work"}
 
 
 def _abs(folder):
