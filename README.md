@@ -1,6 +1,6 @@
 # MedData Agent
 
-![version](https://img.shields.io/badge/version-0.15.0-blue)
+![version](https://img.shields.io/badge/version-0.16.0-blue)
 ![platform](https://img.shields.io/badge/platform-Jetson%20Orin%20Nano-76b900)
 ![model](https://img.shields.io/badge/LLM-local%20only-lightgrey)
 
@@ -60,6 +60,8 @@ orin-console            # creates a new encrypted space
 ```
 
 Typical session: **1** go offline → **3** import → **4** ask or **5** run a tool → **6** export → **q** quit.
+
+Import (**3**) shows the drive as a list: pick folders and files by number (`1,3-5`), `o N` opens a folder to pick inside it, un-picking a file inside a picked folder keeps the rest, `ok` copies only the selection (checksum-verified).
 
 Example questions for the agent:
 

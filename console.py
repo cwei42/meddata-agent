@@ -144,8 +144,9 @@ def list_cases():
         return []
 
 
-def copy_tree(src, dst, manifest=False):
+def copy_tree(src, dst, manifest=False, files=None):
     """Copy with verification: every copied file is read back and its SHA-256 compared with the source.
+    files = only these files (absolute paths under src; default: everything under src).
     manifest=True also writes MANIFEST.sha256 (sha256sum format) into dst."""
     import hashlib
 
@@ -156,9 +157,16 @@ def copy_tree(src, dst, manifest=False):
                 h.update(chunk)
         return h.hexdigest()
 
-    files = sorted(os.path.join(r, f) for r, _, fs in os.walk(src) for f in fs)
+    if files is None:
+        files = sorted(os.path.join(r, f) for r, _, fs in os.walk(src) for f in fs)
+    if not files:
+        c.print("[yellow]nothing to copy[/]")
+        return False
     total = sum(os.path.getsize(f) for f in files)
-    if shutil.disk_usage(os.path.dirname(dst.rstrip("/")) or "/").free < total * 1.05:
+    probe = os.path.abspath(dst)
+    while not os.path.exists(probe) and os.path.dirname(probe) != probe:
+        probe = os.path.dirname(probe)             # dst (the new case) does not exist yet
+    if shutil.disk_usage(probe).free < total * 1.05:
         c.print("[red]not enough free space[/]")
         return False
     done, lines = 0, []
@@ -206,23 +214,130 @@ def usb_unmount(dev):
     c.print(r.stdout.strip() or r.stderr.strip())
 
 
-def browse_dir(root):
-    cur = root
+class Selection:
+    """Files and folders picked under root. A picked folder means everything in it; un-picking something
+    inside a picked folder splits that folder into its other entries."""
+
+    def __init__(self, root):
+        self.root = os.path.abspath(root)
+        self.sel = set()
+
+    @staticmethod
+    def entries(d):
+        try:
+            names = sorted(n for n in os.listdir(d) if not n.startswith("."))
+        except OSError:
+            return []
+        paths = [os.path.join(d, n) for n in names]
+        return [p for p in paths if os.path.isdir(p)] + [p for p in paths if not os.path.isdir(p)]
+
+    def picked(self, p):
+        return any(p == s or p.startswith(s + os.sep) for s in self.sel)
+
+    def partly(self, p):
+        return not self.picked(p) and any(s.startswith(p + os.sep) for s in self.sel)
+
+    def toggle(self, p):
+        p = os.path.abspath(p)
+        if p in self.sel:
+            self.sel.discard(p)
+        elif self.picked(p):                       # inside a picked folder: split that folder
+            top = next(s for s in self.sel if p.startswith(s + os.sep))
+            self.sel.discard(top)
+            node = top
+            while node != p:
+                nxt = os.path.join(node, os.path.relpath(p, node).split(os.sep)[0])
+                self.sel.update(e for e in self.entries(node) if e != nxt)
+                node = nxt
+        else:
+            self.sel = {s for s in self.sel if not s.startswith(p + os.sep)} | {p}
+
+    def files(self):
+        out = set()
+        for s in self.sel:
+            if os.path.isdir(s):
+                out.update(os.path.join(r, f) for r, _, fs in os.walk(s) for f in fs)
+            elif os.path.isfile(s):
+                out.add(s)
+        return sorted(out)
+
+    def base(self):
+        """Folder the copy is relative to: the picked folder itself if it is the only pick (its contents are
+        copied, as before), else the common parent of all picks."""
+        if len(self.sel) == 1 and os.path.isdir(next(iter(self.sel))):
+            return next(iter(self.sel))
+        b = os.path.commonpath(list(self.sel))
+        return b if os.path.isdir(b) and b not in self.sel else os.path.dirname(b)
+
+
+def _parse_numbers(s, n):
+    """'1,3-5 8' -> [1, 3, 4, 5, 8] (only 1..n); None if anything else is in it."""
+    out = []
+    for part in s.replace(",", " ").split():
+        a, _, b = part.partition("-")
+        if not a.isdigit() or (b and not b.isdigit()):
+            return None
+        lo, hi = int(a), int(b or a)
+        out += [i for i in range(lo, hi + 1) if 1 <= i <= n]
+    return out
+
+
+def _du(path, cache):
+    if path not in cache:
+        if os.path.isdir(path):
+            fs = [os.path.join(r, f) for r, _, x in os.walk(path) for f in x]
+            cache[path] = (len(fs), sum(os.path.getsize(f) for f in fs if os.path.isfile(f)))
+        else:
+            cache[path] = (1, os.path.getsize(path) if os.path.isfile(path) else 0)
+    return cache[path]
+
+
+def select_files(root, show_max=60):
+    """Pick files and folders on the drive. Returns a Selection, or None if cancelled."""
+    sel, cur, cache = Selection(root), os.path.abspath(root), {}
     while True:
-        subs = sorted(d for d in os.listdir(cur) if os.path.isdir(os.path.join(cur, d)) and not d.startswith("."))
-        c.print(f"\n[bold]{cur}[/]")
-        c.print("  [cyan]0[/]  ✔ use this folder" + ("" if cur == root else "      [cyan]..[/]  up"))
-        for i, s in enumerate(subs[:60], 1):
-            c.print(f"  [cyan]{i}[/]  📁 {s}")
-        a = Prompt.ask("choice (empty = cancel)", default="")
+        items = sel.entries(cur)
+        files = sel.files()
+        size = sum(_du(f, cache)[1] for f in files)
+        c.print(f"\n[bold]{cur}[/]   selected: [bold]{len(files)}[/] files, {size / 2**20:.0f} MB")
+        for i, p in enumerate(items[:show_max], 1):
+            mark = "[green]■[/]" if sel.picked(p) else "[yellow]◧[/]" if sel.partly(p) else "□"
+            n, b = _du(p, cache)
+            what = f"📁 {os.path.basename(p)}/   [dim]{n} files, {b / 2**20:.0f} MB[/]" if os.path.isdir(p) \
+                else f"   {os.path.basename(p)}   [dim]{b / 2**10:.0f} KB[/]"
+            c.print(f"  {mark} [cyan]{i}[/]  {what}")
+        if len(items) > show_max:
+            c.print(f"  [dim]… {len(items) - show_max} more (use 'a' to pick all in this folder)[/]")
+        c.print("[dim]numbers = pick/unpick (e.g. 1,3-5) · o N = open folder N · .. = up · "
+                "a = all here · x = clear all · ok = copy the selection · empty = cancel[/]")
+        a = Prompt.ask("choice", default="").strip().lower()
         if a == "":
             return None
-        if a == "0":
-            return cur
-        if a == ".." and cur != root:
-            cur = os.path.dirname(cur)
-        elif a.isdigit() and 1 <= int(a) <= len(subs):
-            cur = os.path.join(cur, subs[int(a) - 1])
+        if a == "ok":
+            if files:
+                return sel
+            c.print("[yellow]nothing selected[/]")
+        elif a == "..":
+            if cur != sel.root:
+                cur = os.path.dirname(cur)
+        elif a == "a":
+            for p in items:
+                if not sel.picked(p):
+                    sel.toggle(p)
+        elif a == "x":
+            sel.sel.clear()
+        elif a.startswith("o"):
+            k = a[1:].strip()
+            if k.isdigit() and 1 <= int(k) <= len(items) and os.path.isdir(items[int(k) - 1]):
+                cur = items[int(k) - 1]
+            else:
+                c.print("[yellow]o N opens folder number N[/]")
+        else:
+            nums = _parse_numbers(a, min(len(items), show_max))
+            if not nums:
+                c.print("[yellow]?[/]")
+            for i in nums or []:
+                sel.toggle(items[i - 1])
 
 
 # ------------------------------------------------------------------ actions
@@ -298,9 +413,11 @@ def act_import():
     if not dev:
         return
     try:
-        src = browse_dir(mnt)
-        if not src:
+        picked = select_files(mnt)
+        if not picked:
             return
+        src, files = picked.base(), picked.files()
+        c.print(f"importing {len(files)} files from {len(picked.sel)} selected item(s)")
         c.print("[dim]The case name appears in folder names - use a pseudonym, never a patient name.[/]")
         name = Prompt.ask("case name", default=next_case_name())
         name = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name).strip("._") or next_case_name()
@@ -311,7 +428,7 @@ def act_import():
         if os.path.exists(case):
             c.print(f"[red]case {name} already exists - choose another name[/]")
             return
-        if not copy_tree(src, os.path.join(case, L.ORIGINAL)):
+        if not copy_tree(src, os.path.join(case, L.ORIGINAL), files=files):
             return
         # the case name must not contain a name, ID or birth date of the imported patients
         from toolsets.dicom import export_check as X
@@ -323,7 +440,8 @@ def act_import():
             c.print(f"[yellow]The name contained a patient identifier - case renamed to [bold]{new}[/].[/]")
             name, case = new, os.path.join(VAULT, new)
         J.Journal(case, source="console").note("import", {"case": name}, "import", "done",
-                                               result=f"copied into {L.ORIGINAL}/ from the USB drive")
+                                               result=f"copied {len(files)} selected files into "
+                                                      f"{L.ORIGINAL}/ from the USB drive")
         c.print(f"case [bold]{name}[/]: data in {case}/{L.ORIGINAL}; each processing step gets its own "
                 f"folder in {case}/")
     finally:
@@ -682,7 +800,7 @@ def main():
         off, _ = offline_state()
         menu = [("1", "Go offline" if not off else "Go online again"),
                 ("2", "Session space: active (destroyed on quit)" if vault_unlocked() else "Start a new session space"),
-                ("3", "Import from USB drive  →  new case /data/medical/<case>/original"),
+                ("3", "Import from USB drive (choose files/folders)  →  new case /data/medical/<case>/original"),
                 ("4", "Ask the agent about a dataset"),
                 ("5", "Run a tool directly (report / organize / anonymize / MHA / structures)"),
                 ("6", "Export a result to USB drive"),

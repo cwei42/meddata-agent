@@ -1063,6 +1063,41 @@ def test_xvi_and_checks(tmp):
           "cut-off UID" in rep and "PatientID" in rep and "NOT DICOM" in rep, rep[-1200:])
 
 
+def test_console_selection(tmp):
+    """Import step: pick files/folders on the drive instead of copying everything."""
+    import console as CON
+    root = os.path.join(tmp, "usb")
+    for rel in ["P1/CT/a.dcm", "P1/CT/b.dcm", "P1/RS/s.dcm", "P2/CT/c.dcm", "notes.txt"]:
+        f = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        open(f, "wb").write(b"x" * 10)
+    j = lambda *a: os.path.join(root, *a)
+    rel = lambda s: sorted(os.path.relpath(f, root).replace(os.sep, "/") for f in s.files())
+    s = CON.Selection(root)
+    s.toggle(j("P1"))
+    check("selection: a folder means everything in it", rel(s) == ["P1/CT/a.dcm", "P1/CT/b.dcm", "P1/RS/s.dcm"], rel(s))
+    check("selection: single folder -> its contents are copied", s.base() == j("P1"), s.base())
+    s.toggle(j("P1", "CT", "b.dcm"))
+    check("selection: un-pick one file inside a picked folder",
+          rel(s) == ["P1/CT/a.dcm", "P1/RS/s.dcm"] and s.partly(j("P1")) and s.picked(j("P1", "RS")), rel(s))
+    s.toggle(j("P2", "CT"))
+    check("selection: picks in two folders, common parent kept", s.base() == root and
+          rel(s) == ["P1/CT/a.dcm", "P1/RS/s.dcm", "P2/CT/c.dcm"], (s.base(), rel(s)))
+    s.toggle(j("P1"))
+    check("selection: picking a partly picked folder takes all of it", rel(s) == [
+        "P1/CT/a.dcm", "P1/CT/b.dcm", "P1/RS/s.dcm", "P2/CT/c.dcm"] and len(s.sel) == 2, s.sel)
+    check("selection: number ranges", CON._parse_numbers("1,3-5 9", 6) == [1, 3, 4, 5]
+          and CON._parse_numbers("o 2", 6) is None)
+    out = os.path.join(tmp, "case_sel", "original")
+    s2 = CON.Selection(root)
+    s2.toggle(j("P1", "RS"))
+    s2.toggle(j("notes.txt"))
+    ok = CON.copy_tree(s2.base(), out, files=s2.files())
+    got = sorted(os.path.relpath(os.path.join(r, f), out).replace(os.sep, "/") for r, _, fs in os.walk(out) for f in fs)
+    check("import copies only the selection, paths kept below the common folder",
+          ok and got == ["P1/RS/s.dcm", "notes.txt"], got)
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="orin_tests_")
     print(f"orin-agent regression tests (synthetic data) in {tmp}")
@@ -1071,6 +1106,7 @@ def main():
                      ("German structure names", test_german_names),
                      ("anonymizer: empty attributes", test_empty_stays_empty),
                      ("harness", test_harness_text), ("structure classes", test_structure_categories), ("UID dictionary", test_uids), ("operation log", lambda: test_journal(tmp)), ("allowed values, folders, FD/FP", lambda: test_choices(tmp)), ("CBCT-like case", lambda: test_cbct_like(tmp)), ("XVI and dataset checks", lambda: test_xvi_and_checks(tmp)),
+                     ("import: choose files", lambda: test_console_selection(tmp)),
                      ("command-line tools", test_cli),
                      ("identifiers and names", lambda: test_identifiers_and_names(tmp)),
                      ("thinking mode", test_thinking_harness)]:

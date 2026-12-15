@@ -4,6 +4,15 @@ All notable changes are listed here. The project follows [Semantic Versioning](h
 MAJOR for incompatible changes to data layout or tools, MINOR for new functions, PATCH for fixes.
 Each release is a git tag `vX.Y.Z`; the deployed version and commit are recorded in every result.
 
+## [0.16.0] - 2026-12-15
+
+### Changed
+- Console import (menu 3): choose the folders and files to copy instead of copying a whole folder of the drive;
+  the screen shows files and size of the selection.
+
+### Fixed
+- Console import: the free-space check looked at the new case folder before it existed (error instead of copy).
+
 ## [0.15.0] - 2026-12-10
 
 Checklist from processing the whole CT-CBCT collection (anonymization and export pitfalls), applied as tools.
